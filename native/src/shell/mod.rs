@@ -1001,7 +1001,7 @@ impl Shell {
 
     pub fn open_menu_for_current(&mut self) {
         if let Some(song) = self.current.clone() {
-            sheet::open(self, sheet::Target::Song { song, playlist: None, queued: None }, id("fp-more"), None);
+            sheet::open(self, sheet::Target::Song { song, playlist: None, queued: None, remote: false }, id("fp-more"), None);
         }
     }
 

@@ -30,11 +30,11 @@ const NOTE_H: f32 = 40.0;
 #[derive(Clone, Debug)]
 pub(crate) enum Target {
     // a song, with the playlist of yours or the queue spot it was opened from so it can be taken out of there
-    Song { song: SongItem, playlist: Option<String>, queued: Option<usize> },
+    Song { song: SongItem, playlist: Option<String>, queued: Option<usize>, remote: bool },
     Album(AlbumItem),
     Playlist(PlaylistItem),
-    // a playlist living here, editable when it was made on this computer rather than mirrored from a phone or the liked songs
-    Own { id: String, name: String, editable: bool },
+    // a playlist online or living here, editable when this account made it or it was made on this computer
+    Own { id: String, name: String, editable: bool, remote: bool },
     Artist { id: String },
 }
 
@@ -88,7 +88,7 @@ enum Then {
     PlayNext,
     AddToQueue,
     Radio,
-    AddTo(String, String),
+    AddTo(String, String, bool),
     NewPlaylist,
 }
 
@@ -160,7 +160,7 @@ pub(super) fn open_song_details(shell: &mut Shell, song: SongItem, anchor: Id) {
     shell.backend.song_about(song.clone());
     let s = &mut shell.sheet;
     s.open = true;
-    s.target = Some(Target::Song { song, playlist: None, queued: None });
+    s.target = Some(Target::Song { song, playlist: None, queued: None, remote: false });
     s.page = Page::SongDetails;
     s.return_to_actions = false;
     s.anchor = anchor;
@@ -173,7 +173,7 @@ pub(super) fn open_sleep_timer(shell: &mut Shell, anchor: Id) {
     shell.lyrics_menu = None;
     let s = &mut shell.sheet;
     s.open = true;
-    s.target = Some(Target::Song { song, playlist: None, queued: None });
+    s.target = Some(Target::Song { song, playlist: None, queued: None, remote: false });
     s.page = Page::SleepTimer;
     s.return_to_actions = false;
     s.anchor = anchor;
@@ -183,11 +183,14 @@ pub(super) fn open_sleep_timer(shell: &mut Shell, anchor: Id) {
 // a right click on any card or row, songs, albums, playlists and artists each get their own sheet
 pub(super) fn open_item(shell: &mut Shell, item: YTItem, anchor: Id, at: Option<(f32, f32)>) {
     let target = match item {
-        YTItem::Song(song) => Target::Song { song, playlist: None, queued: None },
+        YTItem::Song(song) => Target::Song { song, playlist: None, queued: None, remote: false },
         YTItem::Album(album) => Target::Album(album),
         YTItem::Artist(artist) => Target::Artist { id: artist.id },
         YTItem::Playlist(p) => match own_playlist(shell, &p.id) {
-            Some(editable) => Target::Own { id: p.id, name: p.title, editable },
+            Some(editable) => {
+                let remote = shell.library.snapshot().is_some_and(|s| s.source == LibrarySource::YouTubeMusic);
+                Target::Own { id: p.id, name: p.title, editable, remote }
+            }
             None => Target::Playlist(p),
         },
     };
@@ -200,16 +203,21 @@ pub(super) fn open_listed(shell: &mut Shell, song: SongItem, list: &CollectionId
         CollectionId::Playlist(pid) if own_playlist(shell, pid) == Some(true) => Some(pid.clone()),
         _ => None,
     };
-    open(shell, Target::Song { song, playlist, queued: None }, anchor, at);
+    let remote = shell.library.snapshot().is_some_and(|s| s.source == LibrarySource::YouTubeMusic);
+    open(shell, Target::Song { song, playlist, queued: None, remote }, anchor, at);
 }
 
 // a song in the queue, which can be taken out of it from here
 pub(super) fn open_queued(shell: &mut Shell, song: SongItem, spot: usize, anchor: Id, at: Option<(f32, f32)>) {
-    open(shell, Target::Song { song, playlist: None, queued: Some(spot) }, anchor, at);
+    open(shell, Target::Song { song, playlist: None, queued: Some(spot), remote: false }, anchor, at);
 }
 
 // one of the playlists made on this computer, the ones you can change
 pub(super) fn is_yours(shell: &Shell, playlist_id: &str) -> bool {
+    // reordering and local edits only apply to playlists on this computer
+    if shell.library.snapshot().is_some_and(|s| s.source == LibrarySource::YouTubeMusic) {
+        return false;
+    }
     own_playlist(shell, playlist_id) == Some(true)
 }
 
@@ -219,9 +227,9 @@ fn own_playlist(shell: &Shell, playlist_id: &str) -> Option<bool> {
         return Some(false);
     }
     let snap = shell.library.snapshot()?;
-    // youtube music's playlists are read only in this phase, so no local edit actions are offered
     if snap.source == LibrarySource::YouTubeMusic {
-        return Some(false);
+        // youtube only lets this account edit the playlists it made
+        return snap.playlists.iter().find(|p| p.id == playlist_id).map(|p| p.owned);
     }
     let found = snap.playlists.iter().chain(&snap.device_playlists).find(|p| p.id == playlist_id)?;
     Some(found.device_id.is_none())
@@ -232,7 +240,7 @@ fn layout(shell: &Shell, target: &Target) -> ([Item; 2], Vec<Vec<Item>>) {
     let play = [Item(Act::Play, "play", "Play"), Item(Act::Shuffle, "shuffle", "Shuffle")];
     let lists = [Item(Act::PlayNext, "playlistPlay", "Play next"), Item(Act::AddToQueue, "queueMusic", "Add to queue"), Item(Act::AddToPlaylist, "playlistAdd", "Add to a playlist")];
     match target {
-        Target::Song { song, playlist, queued } => {
+        Target::Song { song, playlist, queued, .. } => {
             let from_player = shell.sheet.anchor == id("fp-more");
             let liked = shell.liked_ids.contains(&song.id);
             let mut groups = vec![
@@ -278,11 +286,14 @@ fn layout(shell: &Shell, target: &Target) -> ([Item; 2], Vec<Vec<Item>>) {
             (play, vec![lists.to_vec(), more])
         }
         Target::Playlist(_) => (play, vec![lists.to_vec(), vec![Item(Act::StartRadio, "radio", "Start radio"), Item(Act::Share, "share", "Share")]]),
-        Target::Own { id, editable, .. } => {
+        Target::Own { id, editable, remote, .. } => {
             let mut groups = vec![lists.to_vec()];
-            if *editable {
+            // youtube playlists keep their play/shuffle and add-to-list actions, local edit actions come later
+            if *editable && !*remote {
                 let pinned = shell.library.snapshot().is_some_and(|s| s.playlists.iter().any(|p| p.id == *id && p.is_pinned));
                 groups.push(vec![Item(Act::Edit, "list", "Edit"), Item(Act::Pin, "pin", if pinned { "Unpin" } else { "Pin" }), Item(Act::Delete, "close", "Delete")]);
+            } else if *remote {
+                groups.push(vec![Item(Act::Share, "share", "Share")]);
             }
             (play, groups)
         }
@@ -298,7 +309,7 @@ fn act_id(act: Act) -> Id {
 pub(super) fn clicks(shell: &mut Shell, ui: &Ui) {
     if ui.clicked(id("fp-more")) {
         match shell.current.clone().filter(|_| !(shell.sheet.open && shell.sheet.anchor == id("fp-more"))) {
-            Some(song) => open(shell, Target::Song { song, playlist: None, queued: None }, id("fp-more"), None),
+            Some(song) => open(shell, Target::Song { song, playlist: None, queued: None, remote: false }, id("fp-more"), None),
             None => shell.sheet.open = false,
         }
         return;
@@ -449,8 +460,12 @@ fn action_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
                 None => shell.toast("This artist doesn't have a page on YouTube Music.".into()),
             }
         }
-        (Act::RemoveFromPlaylist, Target::Song { song, playlist: Some(playlist_id), .. }) => {
-            shell.backend.playlist(PlaylistEdit::Remove { song_id: song.id.clone(), playlist_id: playlist_id.clone() });
+        (Act::RemoveFromPlaylist, Target::Song { song, playlist: Some(playlist_id), remote, .. }) => {
+            if *remote {
+                shell.backend.yt_playlist_remove(playlist_id.clone(), song.id.clone());
+            } else {
+                shell.backend.playlist(PlaylistEdit::Remove { song_id: song.id.clone(), playlist_id: playlist_id.clone() });
+            }
         }
         (Act::RemoveFromQueue, Target::Song { song, queued: Some(at), .. }) => {
             // the queue may have moved on since the sheet opened, so the song is found again by id
@@ -478,15 +493,16 @@ fn playlist_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
         shell.sheet.page = Page::Actions;
         return;
     }
-    if ui.clicked(id("sheet-create")) {
+    let remote_library = shell.library.snapshot().is_some_and(|s| s.source == LibrarySource::YouTubeMusic);
+    if !remote_library && ui.clicked(id("sheet-create")) {
         shell.sheet.open = false;
         with_songs(shell, &target, Then::NewPlaylist);
         return;
     }
     let lists = writable_playlists(shell, &target);
-    if let Some((pid, pname)) = lists.into_iter().enumerate().find(|(i, _)| ui.clicked(id_at("sheet-list", *i))).map(|(_, l)| l) {
+    if let Some((pid, pname, remote)) = lists.into_iter().enumerate().find(|(i, _)| ui.clicked(id_at("sheet-list", *i))).map(|(_, l)| l) {
         shell.sheet.open = false;
-        with_songs(shell, &target, Then::AddTo(pid, pname));
+        with_songs(shell, &target, Then::AddTo(pid, pname, remote));
     }
 }
 
@@ -501,18 +517,28 @@ fn delete_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
     }
 }
 
-// the playlists made on this computer, leaving out the one the sheet is about (the ones mirrored from a phone can't take new songs here)
-fn writable_playlists(shell: &Shell, target: &Target) -> Vec<(String, String)> {
+// the playlists a song can be added to, remote ones only when this account owns them
+fn writable_playlists(shell: &Shell, target: &Target) -> Vec<(String, String, bool)> {
     let skip = match target {
         Target::Own { id, .. } => Some(id.as_str()),
+        // a song can't be added to the playlist it is already in
+        Target::Song { playlist: Some(id), .. } => Some(id.as_str()),
         _ => None,
     };
     let Some(snap) = shell.library.snapshot() else { return Vec::new() };
-    // youtube music's playlists can't take songs from here, and adding would send a stale local snapshot
     if snap.source == LibrarySource::YouTubeMusic {
-        return Vec::new();
+        return snap
+            .playlists
+            .iter()
+            .filter(|p| p.owned && Some(p.id.as_str()) != skip)
+            .map(|p| (p.id.clone(), p.name.clone(), true))
+            .collect();
     }
-    snap.playlists.iter().filter(|p| p.device_id.is_none() && Some(p.id.as_str()) != skip).map(|p| (p.id.clone(), p.name.clone())).collect()
+    snap.playlists
+        .iter()
+        .filter(|p| p.device_id.is_none() && Some(p.id.as_str()) != skip)
+        .map(|p| (p.id.clone(), p.name.clone(), false))
+        .collect()
 }
 
 fn share(shell: &mut Shell, target: &Target) {
@@ -524,7 +550,18 @@ fn share(shell: &mut Shell, target: &Target) {
         },
         Target::Playlist(p) => format!("https://music.youtube.com/playlist?list={}", p.id.strip_prefix("VL").unwrap_or(&p.id)),
         Target::Artist { id, .. } => format!("https://music.youtube.com/channel/{id}"),
-        Target::Own { .. } => return shell.toast("Playlists on this computer don't have a link to share yet.".into()),
+        Target::Own { id, remote, .. } => {
+            if *remote {
+                let list = if id.as_str() == LOCAL_LIKED_ID {
+                    "LM"
+                } else {
+                    id.strip_prefix("VL").unwrap_or(id)
+                };
+                format!("https://music.youtube.com/playlist?list={list}")
+            } else {
+                return shell.toast("Playlists on this computer don't have a link to share yet.".into());
+            }
+        }
     };
     let copied = crate::system::copy_text(link);
     shell.toast(if copied { "Link copied." } else { "Couldn't copy the link. Try again in a moment." }.into());
@@ -600,7 +637,23 @@ fn finish(shell: &mut Shell, songs: Vec<SongItem>, then: Then) {
             shell.pick(first);
             shell.toast("Starting a radio.".into());
         }
-        Then::AddTo(playlist_id, name) => shell.backend.playlist(PlaylistEdit::AddAll { songs, playlist_id, name }),
+        Then::AddTo(playlist_id, name, remote) => {
+            if remote {
+                // youtube playlists only take songs it knows, so local and phone files stay out
+                let ids: Vec<String> = songs
+                    .into_iter()
+                    .filter(|song| song.source.is_none())
+                    .map(|song| song.id)
+                    .collect();
+                if ids.is_empty() {
+                    shell.toast("No YouTube songs to add.".into());
+                } else {
+                    shell.backend.yt_playlist_add(playlist_id, ids);
+                }
+            } else {
+                shell.backend.playlist(PlaylistEdit::AddAll { songs, playlist_id, name });
+            }
+        }
         Then::NewPlaylist => super::playlist_form::open_new(shell, songs),
     }
 }
@@ -696,24 +749,40 @@ fn actions<'a>(shell: &Shell, ui: &mut Ui, target: &Target) -> (Vec<El<'a>>, f32
 // the playlist picker, a new one made from these songs up top, then yours
 fn playlists<'a>(shell: &mut Shell, ui: &mut Ui, target: &Target) -> (Vec<El<'a>>, f32) {
     let lists = writable_playlists(shell, target);
+    let remote_library = shell.library.snapshot().is_some_and(|s| s.source == LibrarySource::YouTubeMusic);
     let list_h = (lists.len() as f32 * ROW_H).min(ROW_H * 7.0);
-    let ph = PAD * 2.0 + HEAD_H + GAP + ROW_H + if lists.is_empty() { 0.0 } else { GAP + list_h };
-    let create = id("sheet-create");
-    let create_lit = hover(ui, create);
-    let new_row = row()
-        .id(create)
-        .h(ROW_H)
-        .px(14.0)
-        .gap(12.0)
-        .radius(16.0)
-        .align_center()
-        .bg(TILE.lerp(TILE_LIT, create_lit))
-        .child(icon("plus", 15.0, TEXT))
-        .child(text("New playlist", bold(13.5, TEXT)));
-    let mut body = vec![head(ui, "Add to a playlist"), new_row];
+    let mut ph = PAD * 2.0 + HEAD_H;
+    if !remote_library {
+        ph += GAP + ROW_H;
+    }
+    if lists.is_empty() {
+        if remote_library {
+            ph += GAP + NOTE_H;
+        }
+    } else {
+        ph += GAP + list_h;
+    }
+
+    let mut body = vec![head(ui, "Add to a playlist")];
+    if !remote_library {
+        let create = id("sheet-create");
+        let create_lit = hover(ui, create);
+        body.push(
+            row()
+                .id(create)
+                .h(ROW_H)
+                .px(14.0)
+                .gap(12.0)
+                .radius(16.0)
+                .align_center()
+                .bg(TILE.lerp(TILE_LIT, create_lit))
+                .child(icon("plus", 15.0, TEXT))
+                .child(text("New playlist", bold(13.5, TEXT))),
+        );
+    }
     if !lists.is_empty() {
         let mut list = col().scroll_y(id("sheet-lists")).h(list_h).radius(16.0).bg(TILE).clip();
-        for (i, (_, name)) in lists.into_iter().enumerate() {
+        for (i, (_, name, _)) in lists.into_iter().enumerate() {
             let me = id_at("sheet-list", i);
             let lit = hover(ui, me);
             list = list.child(
@@ -729,6 +798,13 @@ fn playlists<'a>(shell: &mut Shell, ui: &mut Ui, target: &Target) -> (Vec<El<'a>
             );
         }
         body.push(list);
+    } else if remote_library {
+        body.push(
+            text("Only playlists you own can be added to.", font(12.5, TEXT_SECONDARY))
+                .w_full()
+                .h(NOTE_H)
+                .px(4.0),
+        );
     }
     (body, ph)
 }

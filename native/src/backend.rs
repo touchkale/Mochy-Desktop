@@ -299,6 +299,8 @@ enum Request {
     YtAccountCheck,
     YtAccountConnect(String),
     YtAccountDisconnect,
+    YtPlaylistAdd { playlist_id: String, video_ids: Vec<String> },
+    YtPlaylistRemove { playlist_id: String, video_id: String },
     CheckUpdate { previews: bool, manual: bool },
     Search { query: String, filter: Option<String>, hide_explicit: bool },
     SearchMore { query: String, filter: String, token: String, hide_explicit: bool },
@@ -1115,6 +1117,46 @@ impl Backend {
                                         Err(message) => Some(Reply::YtAccount(AccountNews::Failed(message))),
                                     }
                                 }
+                                Request::YtPlaylistAdd { playlist_id, video_ids } => {
+                                    if video_ids.is_empty() {
+                                        Some(Reply::Toast("No songs to add.".into()))
+                                    } else {
+                                        match innertube.account().await {
+                                            None => Some(Reply::Toast("Connect a YouTube Music account first.".into())),
+                                            Some(_) => match innertube.add_to_playlist(&playlist_id, &video_ids).await {
+                                                Ok(()) => {
+                                                    if let Some(snapshot) = current_yt_snapshot(&innertube).await {
+                                                        if lib_outgoing.send(LibraryReply::Snapshot(snapshot)).is_ok() {
+                                                            wake();
+                                                        }
+                                                    }
+                                                    let count = video_ids.len();
+                                                    Some(Reply::Toast(if count == 1 {
+                                                        "Added 1 song to the playlist.".to_string()
+                                                    } else {
+                                                        format!("Added {count} songs to the playlist.")
+                                                    }))
+                                                }
+                                                // a refused edit leaves the shown library as it was
+                                                Err(message) => Some(Reply::Toast(message)),
+                                            },
+                                        }
+                                    }
+                                }
+                                Request::YtPlaylistRemove { playlist_id, video_id } => match innertube.account().await {
+                                    None => Some(Reply::Toast("Connect a YouTube Music account first.".into())),
+                                    Some(_) => match innertube.remove_from_playlist(&playlist_id, &video_id).await {
+                                        Ok(()) => {
+                                            if let Some(snapshot) = current_yt_snapshot(&innertube).await {
+                                                if lib_outgoing.send(LibraryReply::Snapshot(snapshot)).is_ok() {
+                                                    wake();
+                                                }
+                                            }
+                                            Some(Reply::Toast("Removed from the playlist.".into()))
+                                        }
+                                        Err(message) => Some(Reply::Toast(message)),
+                                    },
+                                },
                             };
                             if let Some(reply) = reply {
                                 if outgoing.send(reply).is_ok() {
@@ -1220,6 +1262,14 @@ impl Backend {
 
     pub fn toggle_like(&self, song: SongItem, liked: bool) {
         let _ = self.requests.send(Request::ToggleLike { song, liked });
+    }
+
+    pub fn yt_playlist_add(&self, playlist_id: String, video_ids: Vec<String>) {
+        let _ = self.requests.send(Request::YtPlaylistAdd { playlist_id, video_ids });
+    }
+
+    pub fn yt_playlist_remove(&self, playlist_id: String, video_id: String) {
+        let _ = self.requests.send(Request::YtPlaylistRemove { playlist_id, video_id });
     }
 
     // how long a finished song was really heard, for the stats here and on paired devices
