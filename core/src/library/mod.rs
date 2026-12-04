@@ -495,22 +495,37 @@ impl Library {
         }
     }
 
-    pub async fn toggle_like(&self, song: SongItem) -> bool {
+    // sets a song's liked flag, leaving the store alone when it already matches
+    pub async fn set_liked(&self, song: SongItem, liked: bool) {
         let mut store = self.data.write().await;
+        let already = store
+            .songs
+            .get(&song.id)
+            .map(|s| s.liked_at.is_some())
+            .unwrap_or(false);
+        if already == liked {
+            return;
+        }
         let now = Self::now_ms();
         let entry = Self::upsert_song(&mut store, &song);
-        let is_liked = if entry.liked_at.is_some() {
-            entry.liked_at = None;
-            false
-        } else {
-            entry.liked_at = Some(now);
-            true
-        };
+        entry.liked_at = liked.then_some(now);
         if Self::journaled(&song) {
-            Self::journal(&mut store, if is_liked { "like" } else { "unlike" }, &song.id, now, 0);
+            Self::journal(&mut store, if liked { "like" } else { "unlike" }, &song.id, now, 0);
         }
         self.save(&store).await;
-        is_liked
+    }
+
+    pub async fn toggle_like(&self, song: SongItem) -> bool {
+        let liked = !self
+            .data
+            .read()
+            .await
+            .songs
+            .get(&song.id)
+            .map(|s| s.liked_at.is_some())
+            .unwrap_or(false);
+        self.set_liked(song, liked).await;
+        liked
     }
 
     pub async fn record_play(&self, song: SongItem) {

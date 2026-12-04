@@ -263,7 +263,7 @@ enum Request {
     PickPicture,
     // a song living on a paired phone, copied into this computer's music folder
     SaveFromDevice(SongItem),
-    ToggleLike(SongItem),
+    ToggleLike { song: SongItem, liked: bool },
     Playlist(PlaylistEdit),
     RecordPlay(SongItem),
     RecordListen { song: SongItem, started_ms: i64, listened_ms: i64 },
@@ -552,14 +552,8 @@ impl Backend {
                                 Request::Library => {
                                     library.reload().await;
                                     // a connected account replaces the tab with its own library, and a failed read still says why
-                                    let snapshot = match innertube.account().await {
-                                        Some(account) => {
-                                            let name = Some(account.info().name);
-                                            match innertube.yt_library_snapshot(name.clone()).await {
-                                                Ok(snapshot) => snapshot,
-                                                Err(message) => yt_library_error(name, message),
-                                            }
-                                        }
+                                    let snapshot = match current_yt_snapshot(&innertube).await {
+                                        Some(snapshot) => snapshot,
                                         None => library.snapshot().await,
                                     };
                                     if lib_outgoing.send(LibraryReply::Snapshot(snapshot)).is_ok() {
@@ -638,13 +632,45 @@ impl Backend {
                                     }
                                     note.map(Reply::Toast)
                                 }
-                                Request::ToggleLike(song) => {
-                                    library.toggle_like(song).await;
-                                    if lib_outgoing.send(LibraryReply::Snapshot(library.snapshot().await)).is_ok() {
-                                        wake();
+                                Request::ToggleLike { song, liked } => {
+                                    // local and phone files carry ids youtube never issued, so only real youtube songs are rated
+                                    let youtube_song = song.source.is_none();
+                                    match innertube.account().await {
+                                        // signed in, youtube is the source of truth and the local copy only follows an accepted rating
+                                        Some(_) if youtube_song => match innertube.rate_song(&song.id, liked).await {
+                                            Ok(()) => {
+                                                library.set_liked(song, liked).await;
+                                                let snapshot = match current_yt_snapshot(&innertube).await {
+                                                    Some(snapshot) => snapshot,
+                                                    None => library.snapshot().await,
+                                                };
+                                                if lib_outgoing.send(LibraryReply::Snapshot(snapshot)).is_ok() {
+                                                    wake();
+                                                }
+                                                Some(Reply::Toast(if liked { "Liked." } else { "Removed from liked songs." }.into()))
+                                            }
+                                            // a refused rating leaves the local store exactly as it was
+                                            Err(message) => Some(Reply::Toast(message)),
+                                        },
+                                        // the like is recorded here, but the tab keeps showing youtube music's library
+                                        Some(_) => {
+                                            library.set_liked(song, liked).await;
+                                            if let Some(snapshot) = current_yt_snapshot(&innertube).await {
+                                                if lib_outgoing.send(LibraryReply::Snapshot(snapshot)).is_ok() {
+                                                    wake();
+                                                }
+                                            }
+                                            Some(Reply::Toast(if liked { "Liked." } else { "Removed from liked songs." }.into()))
+                                        }
+                                        None => {
+                                            library.set_liked(song, liked).await;
+                                            if lib_outgoing.send(LibraryReply::Snapshot(library.snapshot().await)).is_ok() {
+                                                wake();
+                                            }
+                                            Some(Reply::Toast(if liked { "Liked." } else { "Removed from liked songs." }.into()))
+                                        }
                                     }
-                                    None
-                                }
+                                },
                                 Request::RecordPlay(song) => {
                                     library.record_play(song).await;
                                     None
@@ -1192,8 +1218,8 @@ impl Backend {
         let _ = self.requests.send(Request::Playlist(edit));
     }
 
-    pub fn toggle_like(&self, song: SongItem) {
-        let _ = self.requests.send(Request::ToggleLike(song));
+    pub fn toggle_like(&self, song: SongItem, liked: bool) {
+        let _ = self.requests.send(Request::ToggleLike { song, liked });
     }
 
     // how long a finished song was really heard, for the stats here and on paired devices
@@ -1432,6 +1458,16 @@ async fn lastfm_sign_in(http: &reqwest::Client, key: &str, secret: &str) -> Inte
         }
     }
     IntegrationNews::LastfmFailed("Last.fm wasn't approved in time. Try connecting again.".into())
+}
+
+// the signed in account's library, or an empty snapshot carrying the reason it's empty
+async fn current_yt_snapshot(innertube: &InnerTube) -> Option<LibrarySnapshot> {
+    let account = innertube.account().await?;
+    let name = Some(account.info().name);
+    Some(match innertube.yt_library_snapshot(name.clone()).await {
+        Ok(snapshot) => snapshot,
+        Err(message) => yt_library_error(name, message),
+    })
 }
 
 async fn load_collection(innertube: &InnerTube, library: &Library, id: &CollectionId) -> Result<Collection, String> {

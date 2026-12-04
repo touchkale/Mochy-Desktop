@@ -103,8 +103,9 @@ pub(super) fn handle_command(shell: &mut Shell, cmd: serde_json::Value) {
                     }
                 }
                 "like" => {
+                    let liked = !shell.current_liked();
                     if let Some(song) = shell.current.clone() {
-                        shell.backend.toggle_like(song);
+                        shell.backend.toggle_like(song, liked);
                     }
                 }
                 _ => {}

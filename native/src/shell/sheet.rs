@@ -42,6 +42,7 @@ pub(crate) enum Target {
 enum Act {
     Download,
     PlayNext,
+    ToggleLike,
     AddToPlaylist,
     Share,
     ViewAlbum,
@@ -233,8 +234,15 @@ fn layout(shell: &Shell, target: &Target) -> ([Item; 2], Vec<Vec<Item>>) {
     match target {
         Target::Song { song, playlist, queued } => {
             let from_player = shell.sheet.anchor == id("fp-more");
+            let liked = shell.liked_ids.contains(&song.id);
             let mut groups = vec![
-                vec![Item(Act::AddToPlaylist, "playlistAdd", "Add to a playlist"), Item(Act::Share, "share", "Share"), Item(Act::ViewAlbum, "album", "View album"), Item(Act::ViewArtist, "artist", "View artist")],
+                vec![
+                    Item(Act::AddToPlaylist, "playlistAdd", "Add to a playlist"),
+                    Item(Act::ToggleLike, if liked { "heartFilled" } else { "heart" }, if liked { "Unlike" } else { "Like" }),
+                    Item(Act::Share, "share", "Share"),
+                    Item(Act::ViewAlbum, "album", "View album"),
+                    Item(Act::ViewArtist, "artist", "View artist"),
+                ],
                 vec![Item(Act::StartRadio, "radio", "Start radio"), Item(Act::AddToQueue, "queueMusic", "Add to queue")],
             ];
             if from_player {
@@ -414,6 +422,10 @@ fn action_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
                 shell.pick(song.clone());
             }
             shell.toast("Starting a radio from this song.".into());
+        }
+        (Act::ToggleLike, Target::Song { song, .. }) => {
+            let liked = shell.liked_ids.contains(&song.id);
+            shell.backend.toggle_like(song.clone(), !liked);
         }
         (Act::Share, _) => share(shell, &target),
         (Act::ViewAlbum, Target::Song { song, .. }) => match song.album.clone() {
