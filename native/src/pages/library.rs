@@ -195,7 +195,7 @@ impl LibraryPage {
                 // youtube music has no local stats, categories or new-playlist tile, only its own playlists
                 0 | 1 => {
                     let mut tiles = row().wrap().align_start().gap(TILE_GAP).margin(22.0, 0.0, 0.0, 0.0);
-                    tiles = tiles.child(liked_tile(ui, covers, snap, &mut action));
+                    tiles = tiles.child(liked_tile(ui, covers, snap, &mut action)).child(new_tile(ui));
                     for (i, p) in snap.playlists.iter().enumerate() {
                         tiles = tiles.child(this.tile(ui, covers, p, i, false, &mut action));
                     }

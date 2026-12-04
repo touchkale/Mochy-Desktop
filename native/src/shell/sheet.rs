@@ -89,7 +89,7 @@ enum Then {
     AddToQueue,
     Radio,
     AddTo(String, String, bool),
-    NewPlaylist,
+    NewPlaylist(bool),
 }
 
 // whose songs a sheet is waiting on
@@ -289,7 +289,9 @@ fn layout(shell: &Shell, target: &Target) -> ([Item; 2], Vec<Vec<Item>>) {
         Target::Own { id, editable, remote, .. } => {
             let mut groups = vec![lists.to_vec()];
             // youtube playlists keep their play/shuffle and add-to-list actions, local edit actions come later
-            if *editable && !*remote {
+            if *editable && *remote {
+                groups.push(vec![Item(Act::Edit, "list", "Edit"), Item(Act::Delete, "close", "Delete")]);
+            } else if *editable {
                 let pinned = shell.library.snapshot().is_some_and(|s| s.playlists.iter().any(|p| p.id == *id && p.is_pinned));
                 groups.push(vec![Item(Act::Edit, "list", "Edit"), Item(Act::Pin, "pin", if pinned { "Unpin" } else { "Pin" }), Item(Act::Delete, "close", "Delete")]);
             } else if *remote {
@@ -477,7 +479,13 @@ fn action_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
             }
         }
         (Act::Pin, Target::Own { id, .. }) => shell.backend.playlist(PlaylistEdit::TogglePin(id.clone())),
-        (Act::Edit, Target::Own { id, .. }) => super::playlist_form::open_edit(shell, id),
+        (Act::Edit, Target::Own { id, remote, .. }) => {
+            if *remote {
+                super::playlist_form::open_edit_yt(shell, id)
+            } else {
+                super::playlist_form::open_edit(shell, id)
+            }
+        }
         (Act::Play, _) => with_songs(shell, &target, Then::Play),
         (Act::Shuffle, _) => with_songs(shell, &target, Then::Shuffle),
         (Act::PlayNext, _) => with_songs(shell, &target, Then::PlayNext),
@@ -494,9 +502,9 @@ fn playlist_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
         return;
     }
     let remote_library = shell.library.snapshot().is_some_and(|s| s.source == LibrarySource::YouTubeMusic);
-    if !remote_library && ui.clicked(id("sheet-create")) {
+    if ui.clicked(id("sheet-create")) {
         shell.sheet.open = false;
-        with_songs(shell, &target, Then::NewPlaylist);
+        with_songs(shell, &target, Then::NewPlaylist(remote_library));
         return;
     }
     let lists = writable_playlists(shell, &target);
@@ -511,9 +519,13 @@ fn delete_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
         shell.sheet.page = Page::Actions;
         return;
     }
-    if let (true, Target::Own { id: playlist_id, .. }) = (ui.clicked(id("sheet-confirm")), &target) {
+    if let (true, Target::Own { id: playlist_id, remote, .. }) = (ui.clicked(id("sheet-confirm")), &target) {
         shell.sheet.open = false;
-        shell.backend.playlist(PlaylistEdit::Delete(playlist_id.clone()));
+        if *remote {
+            shell.backend.yt_playlist_delete(playlist_id.clone());
+        } else {
+            shell.backend.playlist(PlaylistEdit::Delete(playlist_id.clone()));
+        }
     }
 }
 
@@ -654,7 +666,13 @@ fn finish(shell: &mut Shell, songs: Vec<SongItem>, then: Then) {
                 shell.backend.playlist(PlaylistEdit::AddAll { songs, playlist_id, name });
             }
         }
-        Then::NewPlaylist => super::playlist_form::open_new(shell, songs),
+        Then::NewPlaylist(remote) => {
+            if remote {
+                super::playlist_form::open_new_yt(shell, songs)
+            } else {
+                super::playlist_form::open_new(shell, songs)
+            }
+        }
     }
 }
 
@@ -751,10 +769,7 @@ fn playlists<'a>(shell: &mut Shell, ui: &mut Ui, target: &Target) -> (Vec<El<'a>
     let lists = writable_playlists(shell, target);
     let remote_library = shell.library.snapshot().is_some_and(|s| s.source == LibrarySource::YouTubeMusic);
     let list_h = (lists.len() as f32 * ROW_H).min(ROW_H * 7.0);
-    let mut ph = PAD * 2.0 + HEAD_H;
-    if !remote_library {
-        ph += GAP + ROW_H;
-    }
+    let mut ph = PAD * 2.0 + HEAD_H + GAP + ROW_H;
     if lists.is_empty() {
         if remote_library {
             ph += GAP + NOTE_H;
@@ -764,22 +779,20 @@ fn playlists<'a>(shell: &mut Shell, ui: &mut Ui, target: &Target) -> (Vec<El<'a>
     }
 
     let mut body = vec![head(ui, "Add to a playlist")];
-    if !remote_library {
-        let create = id("sheet-create");
-        let create_lit = hover(ui, create);
-        body.push(
-            row()
-                .id(create)
-                .h(ROW_H)
-                .px(14.0)
-                .gap(12.0)
-                .radius(16.0)
-                .align_center()
-                .bg(TILE.lerp(TILE_LIT, create_lit))
-                .child(icon("plus", 15.0, TEXT))
-                .child(text("New playlist", bold(13.5, TEXT))),
-        );
-    }
+    let create = id("sheet-create");
+    let create_lit = hover(ui, create);
+    body.push(
+        row()
+            .id(create)
+            .h(ROW_H)
+            .px(14.0)
+            .gap(12.0)
+            .radius(16.0)
+            .align_center()
+            .bg(TILE.lerp(TILE_LIT, create_lit))
+            .child(icon("plus", 15.0, TEXT))
+            .child(text("New playlist", bold(13.5, TEXT))),
+    );
     if !lists.is_empty() {
         let mut list = col().scroll_y(id("sheet-lists")).h(list_h).radius(16.0).bg(TILE).clip();
         for (i, (_, name, _)) in lists.into_iter().enumerate() {
@@ -811,11 +824,15 @@ fn playlists<'a>(shell: &mut Shell, ui: &mut Ui, target: &Target) -> (Vec<El<'a>
 
 fn confirm_delete<'a>(ui: &mut Ui, target: &Target) -> (Vec<El<'a>>, f32) {
     let ph = PAD * 2.0 + HEAD_H + GAP + NOTE_H + GAP + ROW_H + GAP + ROW_H;
-    let name = match target {
-        Target::Own { name, .. } => name.clone(),
-        _ => String::new(),
+    let (name, remote) = match target {
+        Target::Own { name, remote, .. } => (name.clone(), *remote),
+        _ => (String::new(), false),
     };
-    let note = text(format!("\u{201c}{name}\u{201d} will be gone from this computer. Its songs stay in your library."), font(13.0, TEXT_SECONDARY).line_height(1.35)).w_full().h(NOTE_H).px(4.0);
+    let note = if remote {
+        text(format!("\u{201c}{name}\u{201d} will be deleted from YouTube Music. Its songs stay in your library."), font(13.0, TEXT_SECONDARY).line_height(1.35)).w_full().h(NOTE_H).px(4.0)
+    } else {
+        text(format!("\u{201c}{name}\u{201d} will be gone from this computer. Its songs stay in your library."), font(13.0, TEXT_SECONDARY).line_height(1.35)).w_full().h(NOTE_H).px(4.0)
+    };
     (vec![head(ui, "Delete this playlist?"), note, wide_button(ui, id("sheet-confirm"), "Delete", true, true), wide_button(ui, id("sheet-cancel"), "Keep it", true, false)], ph)
 }
 

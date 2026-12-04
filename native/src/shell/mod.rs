@@ -56,7 +56,7 @@ use crate::pages::search::{SearchAction, SearchPage};
 use crate::pages::{Covers, Opened, Picks};
 use crate::theme::{BG, CONTENT_X, CONTENT_X_RAIL_HIDDEN, GUTTER, RIGHT_PANE_W, SURFACE};
 use crate::ui::{div, id, id_at, sub, Curve, Id, Ui};
-use mochy_core::library::AppSettings;
+use mochy_core::library::{AppSettings, LibrarySource};
 use mochy_core::link::LinkStateView;
 use mochy_core::lyrics::models::Lyrics;
 use mochy_core::youtube::models::SongItem;
@@ -1671,7 +1671,13 @@ impl Shell {
                 match action {
                     LibraryAction::Play(songs, i) => self.play_list(songs, i),
                     LibraryAction::Menu(item) => sheet::open_item(self, item, id("pointer-menu"), ui.input.pointer),
-                    LibraryAction::NewPlaylist => playlist_form::open_new(self, Vec::new()),
+                    LibraryAction::NewPlaylist => {
+                        if self.library.snapshot().is_some_and(|s| s.source == LibrarySource::YouTubeMusic) {
+                            playlist_form::open_new_yt(self, Vec::new());
+                        } else {
+                            playlist_form::open_new(self, Vec::new());
+                        }
+                    }
                     other => {
                         if let Some(opened) = self.library.handle(other, &self.backend) {
                             self.open(opened, clicked_rect);

@@ -301,6 +301,9 @@ enum Request {
     YtAccountDisconnect,
     YtPlaylistAdd { playlist_id: String, video_ids: Vec<String> },
     YtPlaylistRemove { playlist_id: String, video_id: String },
+    YtPlaylistCreate { name: String, description: String, songs: Vec<SongItem> },
+    YtPlaylistEdit { id: String, name: String, description: Option<String> },
+    YtPlaylistDelete { id: String },
     CheckUpdate { previews: bool, manual: bool },
     Search { query: String, filter: Option<String>, hide_explicit: bool },
     SearchMore { query: String, filter: String, token: String, hide_explicit: bool },
@@ -1157,6 +1160,56 @@ impl Backend {
                                         Err(message) => Some(Reply::Toast(message)),
                                     },
                                 },
+                                Request::YtPlaylistCreate { name, description, songs } => match innertube.account().await {
+                                    None => Some(Reply::Toast("Connect a YouTube Music account first.".into())),
+                                    Some(_) => {
+                                        // youtube playlists only hold songs it knows, so local and phone files stay out
+                                        let ids: Vec<String> = songs
+                                            .into_iter()
+                                            .filter(|song| song.source.is_none())
+                                            .map(|song| song.id)
+                                            .collect();
+                                        match innertube.create_playlist(&name, &description, &ids).await {
+                                            Ok(_) => {
+                                                if let Some(snapshot) = current_yt_snapshot(&innertube).await {
+                                                    if lib_outgoing.send(LibraryReply::Snapshot(snapshot)).is_ok() {
+                                                        wake();
+                                                    }
+                                                }
+                                                Some(Reply::Toast(format!("Created \"{name}\" on YouTube Music.")))
+                                            }
+                                            Err(message) => Some(Reply::Toast(message)),
+                                        }
+                                    }
+                                },
+                                Request::YtPlaylistEdit { id, name, description } => match innertube.account().await {
+                                    None => Some(Reply::Toast("Connect a YouTube Music account first.".into())),
+                                    Some(_) => match innertube.edit_playlist(&id, Some(&name), description.as_deref()).await {
+                                        Ok(()) => {
+                                            if let Some(snapshot) = current_yt_snapshot(&innertube).await {
+                                                if lib_outgoing.send(LibraryReply::Snapshot(snapshot)).is_ok() {
+                                                    wake();
+                                                }
+                                            }
+                                            Some(Reply::Toast("Playlist updated.".into()))
+                                        }
+                                        Err(message) => Some(Reply::Toast(message)),
+                                    },
+                                },
+                                Request::YtPlaylistDelete { id } => match innertube.account().await {
+                                    None => Some(Reply::Toast("Connect a YouTube Music account first.".into())),
+                                    Some(_) => match innertube.delete_playlist(&id).await {
+                                        Ok(()) => {
+                                            if let Some(snapshot) = current_yt_snapshot(&innertube).await {
+                                                if lib_outgoing.send(LibraryReply::Snapshot(snapshot)).is_ok() {
+                                                    wake();
+                                                }
+                                            }
+                                            Some(Reply::Toast("Playlist deleted from YouTube Music.".into()))
+                                        }
+                                        Err(message) => Some(Reply::Toast(message)),
+                                    },
+                                },
                             };
                             if let Some(reply) = reply {
                                 if outgoing.send(reply).is_ok() {
@@ -1270,6 +1323,18 @@ impl Backend {
 
     pub fn yt_playlist_remove(&self, playlist_id: String, video_id: String) {
         let _ = self.requests.send(Request::YtPlaylistRemove { playlist_id, video_id });
+    }
+
+    pub fn yt_playlist_create(&self, name: String, description: String, songs: Vec<SongItem>) {
+        let _ = self.requests.send(Request::YtPlaylistCreate { name, description, songs });
+    }
+
+    pub fn yt_playlist_edit(&self, id: String, name: String, description: Option<String>) {
+        let _ = self.requests.send(Request::YtPlaylistEdit { id, name, description });
+    }
+
+    pub fn yt_playlist_delete(&self, id: String) {
+        let _ = self.requests.send(Request::YtPlaylistDelete { id });
     }
 
     // how long a finished song was really heard, for the stats here and on paired devices

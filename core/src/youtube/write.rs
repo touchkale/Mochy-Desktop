@@ -53,6 +53,57 @@ impl InnerTube {
         validate_write(&response)
     }
 
+    // a new private playlist, with the first hundred songs in the create call and the rest added afterwards
+    pub async fn create_playlist(&self, title: &str, description: &str, video_ids: &[String]) -> Result<String, String> {
+        self.require_account().await?;
+        validate_playlist_title(title)?;
+        let first = &video_ids[..video_ids.len().min(100)];
+        let response = self
+            .post(
+                "playlist/create",
+                &YouTubeClient::WEB_REMIX,
+                create_body(title, description, first),
+                &[],
+            )
+            .await?;
+        validate_write(&response)?;
+        let playlist_id = response
+            .get("playlistId")
+            .string()
+            .ok_or_else(|| "YouTube Music didn't return the new playlist.".to_string())?;
+        if video_ids.len() > first.len() {
+            self.add_to_playlist(&playlist_id, &video_ids[first.len()..]).await?;
+        }
+        Ok(playlist_id)
+    }
+
+    // only the fields that changed are sent, so a rename never clears the description
+    pub async fn edit_playlist(&self, playlist_id: &str, name: Option<&str>, description: Option<&str>) -> Result<(), String> {
+        self.require_account().await?;
+        let response = self
+            .post(
+                "browse/edit_playlist",
+                &YouTubeClient::WEB_REMIX,
+                edit_body(playlist_id, edit_actions(name, description)),
+                &[],
+            )
+            .await?;
+        validate_write(&response)
+    }
+
+    pub async fn delete_playlist(&self, playlist_id: &str) -> Result<(), String> {
+        self.require_account().await?;
+        let response = self
+            .post(
+                "playlist/delete",
+                &YouTubeClient::WEB_REMIX,
+                delete_body(playlist_id),
+                &[],
+            )
+            .await?;
+        validate_write(&response)
+    }
+
     async fn require_account(&self) -> Result<(), String> {
         if self.account().await.is_none() {
             return Err("Connect a YouTube Music account first.".to_string());
@@ -148,6 +199,47 @@ pub fn edit_body(playlist_id: &str, actions: Value) -> Value {
     json!({ "playlistId": playlist_id, "actions": actions })
 }
 
+pub fn create_body(title: &str, description: &str, video_ids: &[String]) -> Value {
+    let mut body = json!({
+        "title": title,
+        "description": description,
+        "privacyStatus": "PRIVATE"
+    });
+    if !video_ids.is_empty() {
+        body["videoIds"] = json!(video_ids);
+    }
+    body
+}
+
+pub fn edit_actions(name: Option<&str>, description: Option<&str>) -> Value {
+    let mut actions = Vec::new();
+    if let Some(name) = name {
+        actions.push(json!({
+            "action": "ACTION_SET_PLAYLIST_NAME",
+            "playlistName": name
+        }));
+    }
+    if let Some(description) = description {
+        actions.push(json!({
+            "action": "ACTION_SET_PLAYLIST_DESCRIPTION",
+            "playlistDescription": description
+        }));
+    }
+    Value::Array(actions)
+}
+
+pub fn delete_body(playlist_id: &str) -> Value {
+    json!({ "playlistId": playlist_id })
+}
+
+// youtube refuses a few characters in a playlist name, so they're caught before a round trip
+pub fn validate_playlist_title(title: &str) -> Result<(), String> {
+    if title.contains('<') || title.contains('>') {
+        return Err("Playlist names can't contain < or >.".to_string());
+    }
+    Ok(())
+}
+
 // youtube answers some edits with no status at all, and only a status it did send can be a refusal
 pub fn validate_write(response: &Json) -> Result<(), String> {
     match response.get("status").string() {
@@ -160,7 +252,7 @@ pub fn validate_write(response: &Json) -> Result<(), String> {
 
 // the action's own removedVideoId is the strongest signal, the tile's watch id is the fallback for older answers
 pub fn set_video_id_in(renderer: &Json, video_id: &str) -> Option<String> {
-    let actions = edit_actions(renderer);
+    let actions = menu_edit_actions(renderer);
     for action in &actions {
         if action.get("removedVideoId").string().as_deref() == Some(video_id) {
             if let Some(set_video_id) = action.get("setVideoId").string() {
@@ -184,7 +276,7 @@ fn set_video_id_in_items(items: &[Json], video_id: &str) -> Option<String> {
         .find_map(|item| set_video_id_in(item.get("musicResponsiveListItemRenderer"), video_id))
 }
 
-fn edit_actions(renderer: &Json) -> Vec<&Json> {
+fn menu_edit_actions(renderer: &Json) -> Vec<&Json> {
     let mut actions = Vec::new();
     for item in renderer.get("menu").get("menuRenderer").get("items").array() {
         let service = item.get("menuServiceItemRenderer");
@@ -321,6 +413,48 @@ mod tests {
         assert!(validate_write(&Json(json!({ "status": "STATUS_SUCCEEDED" }))).is_ok());
         let refused = validate_write(&Json(json!({ "status": "STATUS_FAILED" })));
         assert!(refused.is_err_and(|message| message.contains("didn't accept")));
+    }
+
+    #[test]
+    fn create_body_is_private_and_can_carry_videos() {
+        let body = create_body("Mix", "for later", &["a".to_string(), "b".to_string()]);
+        assert_eq!(body["title"], "Mix");
+        assert_eq!(body["description"], "for later");
+        assert_eq!(body["privacyStatus"], "PRIVATE");
+        assert_eq!(body["videoIds"], json!(["a", "b"]));
+        assert!(create_body("Empty", "", &[]).get("videoIds").is_none());
+    }
+
+    #[test]
+    fn edit_actions_only_touch_the_fields_given() {
+        assert_eq!(
+            edit_actions(Some("New name"), None),
+            json!([{ "action": "ACTION_SET_PLAYLIST_NAME", "playlistName": "New name" }])
+        );
+        assert_eq!(
+            edit_actions(None, Some("about")),
+            json!([{ "action": "ACTION_SET_PLAYLIST_DESCRIPTION", "playlistDescription": "about" }])
+        );
+        assert_eq!(
+            edit_actions(Some("n"), Some("")),
+            json!([
+                { "action": "ACTION_SET_PLAYLIST_NAME", "playlistName": "n" },
+                { "action": "ACTION_SET_PLAYLIST_DESCRIPTION", "playlistDescription": "" }
+            ])
+        );
+        assert_eq!(edit_actions(None, None), json!([]));
+    }
+
+    #[test]
+    fn delete_body_names_the_playlist() {
+        assert_eq!(delete_body("PL1"), json!({ "playlistId": "PL1" }));
+    }
+
+    #[test]
+    fn titles_with_angle_brackets_are_refused() {
+        assert!(validate_playlist_title("Road trip").is_ok());
+        assert!(validate_playlist_title("a < b").is_err());
+        assert!(validate_playlist_title("a > b").is_err());
     }
 
     fn renderer(actions: Value, watch_video_id: Option<&str>) -> Json {
