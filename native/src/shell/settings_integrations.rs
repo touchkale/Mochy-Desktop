@@ -35,12 +35,23 @@ pub(crate) struct IntegrationsUi {
     lfm_secret: String,
     pub lastfm_waiting: bool,
     pub lb_checking: bool,
+    yt_cookie: String,
+    yt_name: Option<String>,
+    yt_handle: Option<String>,
+    yt_checking: bool,
+    yt_error: Option<String>,
+    yt_expired: bool,
 }
 
 impl IntegrationsUi {
     pub fn reset(&mut self) {
         self.sub = None;
         self.loaded = false;
+        // a pasted session shouldn't sit in memory once the settings pages are left
+        self.yt_cookie.clear();
+        self.yt_error = None;
+        self.yt_checking = false;
+        self.yt_expired = false;
     }
 }
 
@@ -51,7 +62,7 @@ pub(super) fn render<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El
     if ui.clicked(id("int-back")) {
         shell.settings_ui.integrations.sub = None;
     }
-    for (me, sub) in [("int-open-discord", "discord"), ("int-open-lastfm", "lastfm"), ("int-open-lb", "listenbrainz")] {
+    for (me, sub) in [("int-open-discord", "discord"), ("int-open-lastfm", "lastfm"), ("int-open-lb", "listenbrainz"), ("int-open-yt", "ytmusic")] {
         if ui.clicked(id(me)) {
             shell.settings_ui.integrations.sub = Some(sub);
         }
@@ -60,6 +71,7 @@ pub(super) fn render<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El
         Some("discord") => discord_page(shell, ui, dirty),
         Some("lastfm") => lastfm_page(shell, ui, dirty),
         Some("listenbrainz") => listenbrainz_page(shell, ui, dirty),
+        Some("ytmusic") => ytmusic_page(shell, ui),
         _ => hub(shell, ui, dirty),
     }
 }
@@ -75,6 +87,8 @@ fn load_fields(shell: &mut Shell) {
     f.lfm_key = pref_str(s, &["integrations", "lastfm", "key"], "").to_string();
     f.lfm_secret = pref_str(s, &["integrations", "lastfm", "secret"], "").to_string();
     f.loaded = true;
+    // the signed in account lives in the backend, not in settings, so ask it once when the page first opens
+    shell.backend.ytmusic_status();
 }
 
 fn hub<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
@@ -88,6 +102,13 @@ fn hub<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
     };
     let lfm_user = pref_str(s, &["integrations", "lastfm", "user"], "").to_string();
     let lb_user = pref_str(s, &["integrations", "listenbrainz", "user"], "").to_string();
+    let yt_name = shell.settings_ui.integrations.yt_name.clone();
+    let yt_expired = shell.settings_ui.integrations.yt_expired;
+    let yt_line = match (&yt_name, yt_expired) {
+        (Some(name), true) => format!("Cookie expired for {name}"),
+        (Some(name), false) => format!("Signed in as {name}"),
+        (None, _) => "Not connected".to_string(),
+    };
     let signed = |user: &str| if user.is_empty() { "Not connected".to_string() } else { format!("Signed in as {user}") };
 
     let scrobble = scrobbling_on(s);
@@ -114,6 +135,7 @@ fn hub<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
         .child(hub_card(ui, "int-open-discord", "share", "Discord", discord_line, discord_live))
         .child(hub_card(ui, "int-open-lastfm", "chart", "Last.fm", signed(&lfm_user), !lfm_user.is_empty()))
         .child(hub_card(ui, "int-open-lb", "music", "ListenBrainz", signed(&lb_user), !lb_user.is_empty()))
+        .child(hub_card(ui, "int-open-yt", "music", "YouTube Music", yt_line, yt_name.is_some() && !yt_expired))
         .child(section_title("Scrobbling"))
         .child(card_group().child(r_scrob).child(row_divider()).child(r_at))
         .child_opt(note)
@@ -396,6 +418,176 @@ fn listenbrainz_page<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El
         )
     };
     col().w_full().child(back_button(ui, id("int-back"), "Integrations")).child(page_title("ListenBrainz")).child(body)
+}
+
+// the youtube music account, connected by pasting the whole cookie header devtools shows
+fn ytmusic_page<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
+    let signed_in = shell.settings_ui.integrations.yt_name.is_some();
+    let checking = shell.settings_ui.integrations.yt_checking;
+    let expired = shell.settings_ui.integrations.yt_expired;
+    let error = shell.settings_ui.integrations.yt_error.clone();
+
+    if signed_in {
+        if ui.clicked(id("yt-check")) && !checking {
+            shell.settings_ui.integrations.yt_checking = true;
+            shell.settings_ui.integrations.yt_error = None;
+            shell.backend.ytmusic_check();
+        }
+        // the backend lock is the real guarantee, this only keeps a second request off a busy one
+        if ui.clicked(id("yt-disconnect")) && !checking {
+            shell.backend.ytmusic_disconnect();
+        }
+    }
+
+    let body = if signed_in {
+        let name = shell.settings_ui.integrations.yt_name.clone().unwrap_or_default();
+        let handle = shell.settings_ui.integrations.yt_handle.clone();
+        let label = if checking { "Checking..." } else { "Check" };
+        let title = if expired {
+            format!("Cookie expired for {name}")
+        } else {
+            format!("Signed in as {name}")
+        };
+        card_group().child(
+            row()
+                .w_full()
+                .px(14.0)
+                .py(12.0)
+                .gap(12.0)
+                .align_center()
+                .child(light_badge("check"))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(text(title, bold(14.0, TEXT)))
+                        .child_if(handle.is_some(), || text(handle.unwrap_or_default(), font(12.5, TEXT_SECONDARY))),
+                )
+                .child(action_pill(ui, id("yt-check"), label, false, false))
+                .child(action_pill(ui, id("yt-disconnect"), "Disconnect", true, false)),
+        )
+    } else {
+        let (field, _, submitted) = text_field(
+            ui,
+            id("yt-cookie"),
+            &mut shell.settings_ui.integrations.yt_cookie,
+            TextFieldOpts { placeholder: "Cookie: __Secure-3PAPISID=...", max_len: 8192, ..TextFieldOpts::default() },
+        );
+        if ui.clicked(id("yt-paste")) {
+            if let Some(pasted) = crate::system::paste_text() {
+                // a header copied from devtools wraps, and the field would keep every line
+                let pasted: String = pasted.trim().chars().take(8192).collect();
+                shell.settings_ui.integrations.yt_cookie = pasted;
+                shell.settings_ui.integrations.yt_error = None;
+            }
+        }
+        if (ui.clicked(id("yt-connect")) || submitted) && !shell.settings_ui.integrations.yt_checking {
+            let cookie = shell.settings_ui.integrations.yt_cookie.trim().to_string();
+            if cookie.is_empty() {
+                shell.toast("Paste your YouTube Music cookie first.".into());
+            } else {
+                shell.settings_ui.integrations.yt_checking = true;
+                shell.settings_ui.integrations.yt_error = None;
+                shell.backend.ytmusic_connect(cookie);
+            }
+        }
+        let label = if checking { "Checking..." } else { "Connect" };
+        card_group()
+            .pad(14.0, 14.0, 14.0, 14.0)
+            .gap(10.0)
+            .child(
+                text(
+                    "Open music.youtube.com signed in, open the browser's Network tab, reload the page, then copy the whole Cookie request header.",
+                    font(12.5, TEXT_SECONDARY).line_height(1.35).lines(3),
+                ),
+            )
+            .child(field)
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(action_pill(ui, id("yt-paste"), "Paste", false, false))
+                    .child(action_pill(ui, id("yt-connect"), label, false, true)),
+            )
+    };
+
+    col()
+        .w_full()
+        .child(back_button(ui, id("int-back"), "Integrations"))
+        .child(page_title("YouTube Music"))
+        .child(body)
+        .child_opt(error.map(|message| text(message, font(12.5, TEXT_SECONDARY)).margin(10.0, 0.0, 0.0, 0.0)))
+        .child(
+            text(
+                "The cookie is a full Google session. It stays on this computer, and Disconnect deletes it.",
+                font(12.0, TEXT_TERTIARY),
+            )
+            .margin(12.0, 0.0, 0.0, 6.0),
+        )
+}
+
+// what the youtube music account answered, kept on the page and never carrying the cookie itself
+pub(super) fn accept_account(shell: &mut Shell, news: crate::backend::AccountNews) {
+    use crate::backend::AccountNews;
+    let mut toast = None;
+    let refresh = {
+        let f = &mut shell.settings_ui.integrations;
+        f.yt_checking = false;
+        match news {
+            AccountNews::Status(info) => {
+                f.yt_error = None;
+                f.yt_expired = false;
+                match info {
+                    Some(info) => {
+                        f.yt_name = Some(info.name);
+                        f.yt_handle = info.handle;
+                    }
+                    None => {
+                        f.yt_name = None;
+                        f.yt_handle = None;
+                    }
+                }
+                false
+            }
+            AccountNews::Connected(info) => {
+                f.yt_error = None;
+                f.yt_expired = false;
+                f.yt_cookie.clear();
+                f.yt_name = Some(info.name.clone());
+                f.yt_handle = info.handle;
+                toast = Some(format!("YouTube Music connected as {}.", info.name));
+                true
+            }
+            AccountNews::Expired(message) => {
+                f.yt_expired = true;
+                f.yt_error = Some(message.clone());
+                toast = Some(message);
+                false
+            }
+            AccountNews::Failed(message) => {
+                f.yt_expired = false;
+                f.yt_error = Some(message.clone());
+                toast = Some(message);
+                false
+            }
+            AccountNews::Disconnected => {
+                f.yt_error = None;
+                f.yt_expired = false;
+                f.yt_cookie.clear();
+                f.yt_name = None;
+                f.yt_handle = None;
+                toast = Some("YouTube Music disconnected.".to_string());
+                true
+            }
+        }
+    };
+    if let Some(message) = toast {
+        shell.toast(message);
+    }
+    if refresh {
+        shell.backend.home();
+        shell.backend.library();
+    }
 }
 
 // what the sign-ins answered, saved into settings

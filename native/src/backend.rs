@@ -12,6 +12,7 @@ use mochy_core::local::LocalMusic;
 use mochy_core::lyrics::models::{Lyrics, LyricsProvider, LyricsQuery};
 use mochy_core::lyrics::service::LyricsService;
 use mochy_core::recommend::{self, Recommender, RowKind, Taste};
+use mochy_core::youtube::account::{Account, AccountInfo};
 use mochy_core::youtube::innertube::InnerTube;
 use mochy_core::youtube::models::{ArtistPage, FeedSection, HomePage, MoodSection, NextResult, SearchSuggestions, SongItem, StreamInfo, WatchEndpoint, YTItem};
 use serde_json::{json, Value};
@@ -115,6 +116,7 @@ pub enum Reply {
     Storage(StorageStats),
     Toast(String),
     Integration(IntegrationNews),
+    YtAccount(AccountNews),
     Update(UpdateNews),
     Search { query: String, filter: Option<String>, result: Result<SearchOutcome, String> },
     SearchMore { query: String, filter: String, result: Result<(Vec<YTItem>, Option<String>), String> },
@@ -180,6 +182,15 @@ pub enum IntegrationNews {
     LastfmFailed(String),
     ListenbrainzChecked(Result<String, String>),
     ScrobbleFailed(String),
+}
+
+// what youtube music said about the stored cookie, the current account or a fresh sign-in
+pub enum AccountNews {
+    Status(Option<AccountInfo>),
+    Connected(AccountInfo),
+    Expired(String),
+    Failed(String),
+    Disconnected,
 }
 
 // changes to the playlists made on this computer
@@ -283,6 +294,10 @@ enum Request {
     Scrobble(Accounts, Listen),
     LastfmConnect { key: String, secret: String },
     ListenbrainzCheck(String),
+    YtAccountStatus,
+    YtAccountCheck,
+    YtAccountConnect(String),
+    YtAccountDisconnect,
     CheckUpdate { previews: bool, manual: bool },
     Search { query: String, filter: Option<String>, hide_explicit: bool },
     SearchMore { query: String, filter: String, token: String, hide_explicit: bool },
@@ -335,11 +350,18 @@ impl Backend {
                     let lyrics = LyricsService::new(innertube.clone());
                     let recommender = Recommender::new(innertube.clone());
                     let library = Library::new();
+                    // the cookie keeps to its own file beside the library, so profile switches and exports never carry it
+                    let account_path = library.data_dir().join("ytmusic-account.json");
+                    if let Some(account) = Account::load(&account_path) {
+                        innertube.set_account(Some(account)).await;
+                    }
                     let local = LocalMusic::new(&library.data_dir());
                     let mods = Arc::new(tokio::sync::RwLock::new(modules::load(&library.data_dir())));
                     let link = LinkHub::new(library.clone(), local.clone());
                     // caps concurrent cover decodes so startup shelves never pile up dozens of decoded bitmaps in ram
                     let image_gate = Arc::new(tokio::sync::Semaphore::new(4));
+                    // account changes share one lock, so a slow check can't overwrite a newer sign-in or sign-out
+                    let account_lock = Arc::new(tokio::sync::Mutex::new(()));
 
                     // start mochy link in the background so pairing, mDNS, remote control and library sync stay live
                     let ev_link = link_outgoing.clone();
@@ -400,6 +422,8 @@ impl Backend {
                         let mods = mods.clone();
                         let recommender = recommender.clone();
                         let image_gate = image_gate.clone();
+                        let account_lock = account_lock.clone();
+                        let account_path = account_path.clone();
                         let (innertube, lyrics, library, local, link, outgoing, lib_outgoing, link_outgoing, wake) = (
                             innertube.clone(),
                             lyrics.clone(),
@@ -982,6 +1006,77 @@ impl Backend {
                                 Request::ListenbrainzCheck(token) => {
                                     Some(Reply::Integration(IntegrationNews::ListenbrainzChecked(scrobble::listenbrainz_user(&innertube.http, &token).await)))
                                 }
+                                Request::YtAccountStatus => {
+                                    let account = innertube.account().await;
+                                    Some(Reply::YtAccount(AccountNews::Status(account.map(|a| a.info()))))
+                                }
+                                Request::YtAccountCheck => {
+                                    // queue behind any connect or disconnect, then read the account that actually survived it
+                                    let _account_guard = account_lock.lock().await;
+                                    match innertube.account().await {
+                                        None => Some(Reply::YtAccount(AccountNews::Status(None))),
+                                        Some(account) => match innertube.account_info().await {
+                                            Ok(info) => {
+                                                let mut updated = account;
+                                                updated.name = Some(info.name.clone());
+                                                updated.handle = info.handle.clone();
+                                                updated.photo = info.photo.clone();
+                                                innertube.set_account(Some(updated.clone())).await;
+                                                match updated.save(&account_path) {
+                                                    Ok(()) => Some(Reply::YtAccount(AccountNews::Status(Some(info)))),
+                                                    // the live cookie still works, but claiming a fresh check without saving would hide the failure
+                                                    Err(message) => Some(Reply::YtAccount(AccountNews::Failed(message))),
+                                                }
+                                            }
+                                            // an expired cookie is kept so its owner can reconnect or disconnect it
+                                            Err(message) => Some(Reply::YtAccount(AccountNews::Expired(message))),
+                                        },
+                                    }
+                                }
+                                Request::YtAccountConnect(cookie) => {
+                                    let _account_guard = account_lock.lock().await;
+                                    let previous = innertube.account().await;
+                                    match Account::from_cookie(&cookie) {
+                                        Err(message) => Some(Reply::YtAccount(AccountNews::Failed(message))),
+                                        Ok(candidate) => {
+                                            innertube.set_account(Some(candidate.clone())).await;
+                                            match innertube.account_info().await {
+                                                Ok(info) => {
+                                                    let mut account = candidate;
+                                                    account.name = Some(info.name.clone());
+                                                    account.handle = info.handle.clone();
+                                                    account.photo = info.photo.clone();
+                                                    match account.save(&account_path) {
+                                                        Ok(()) => {
+                                                            innertube.set_account(Some(account)).await;
+                                                            Some(Reply::YtAccount(AccountNews::Connected(info)))
+                                                        }
+                                                        // the new cookie is only adopted once it is on disk
+                                                        Err(message) => {
+                                                            innertube.set_account(previous).await;
+                                                            Some(Reply::YtAccount(AccountNews::Failed(message)))
+                                                        }
+                                                    }
+                                                }
+                                                Err(message) => {
+                                                    innertube.set_account(previous).await;
+                                                    Some(Reply::YtAccount(AccountNews::Failed(message)))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Request::YtAccountDisconnect => {
+                                    let _account_guard = account_lock.lock().await;
+                                    match Account::remove(&account_path) {
+                                        Ok(()) => {
+                                            innertube.clear_account().await;
+                                            Some(Reply::YtAccount(AccountNews::Disconnected))
+                                        }
+                                        // a session still on disk must not look signed out in the ui
+                                        Err(message) => Some(Reply::YtAccount(AccountNews::Failed(message))),
+                                    }
+                                }
                             };
                             if let Some(reply) = reply {
                                 if outgoing.send(reply).is_ok() {
@@ -1259,6 +1354,24 @@ impl Backend {
 
     pub fn listenbrainz_check(&self, token: String) {
         let _ = self.requests.send(Request::ListenbrainzCheck(token));
+    }
+
+    // who is signed in to youtube music, answered from memory without touching the network
+    pub fn ytmusic_status(&self) {
+        let _ = self.requests.send(Request::YtAccountStatus);
+    }
+
+    // proves the saved cookie still works so an expired account shows on the settings page
+    pub fn ytmusic_check(&self) {
+        let _ = self.requests.send(Request::YtAccountCheck);
+    }
+
+    pub fn ytmusic_connect(&self, cookie: String) {
+        let _ = self.requests.send(Request::YtAccountConnect(cookie));
+    }
+
+    pub fn ytmusic_disconnect(&self) {
+        let _ = self.requests.send(Request::YtAccountDisconnect);
     }
 
     // discord's status lives on its own thread, these only pass a wish along

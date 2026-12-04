@@ -1,3 +1,4 @@
+use crate::youtube::account::{Account, AccountInfo};
 use crate::youtube::client::YouTubeClient;
 use crate::youtube::json::Json;
 use crate::youtube::models::*;
@@ -13,12 +14,17 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 
+// youtube answers 200 with a signed out menu for a dead cookie, so this is what the settings page shows then
+const REJECTED_COOKIE: &str = "YouTube Music didn't accept the saved cookie. Reconnect with a fresh one.";
+
 pub struct InnerTube {
     pub http: Client,
     pub stream_http: Client,
     visitor_data: RwLock<Option<String>>,
     stream_cache: RwLock<HashMap<String, StreamInfo>>,
     proxy_port: RwLock<u16>,
+    // the signed in account, when one was connected, so home, search and radio answer for it
+    account: RwLock<Option<Account>>,
 }
 
 impl InnerTube {
@@ -39,7 +45,31 @@ impl InnerTube {
             visitor_data: RwLock::new(None),
             stream_cache: RwLock::new(HashMap::new()),
             proxy_port: RwLock::new(0),
+            account: RwLock::new(None),
         })
+    }
+
+    pub async fn set_account(&self, account: Option<Account>) {
+        *self.account.write().await = account;
+    }
+
+    pub async fn account(&self) -> Option<Account> {
+        self.account.read().await.clone()
+    }
+
+    pub async fn clear_account(&self) {
+        *self.account.write().await = None;
+    }
+
+    // asks youtube music who the stored cookie belongs to, which also proves the cookie still works
+    pub async fn account_info(&self) -> Result<AccountInfo, String> {
+        if self.account().await.is_none() {
+            return Err("Connect a YouTube Music account first.".to_string());
+        }
+        let response = self
+            .post("account/account_menu", &YouTubeClient::WEB_REMIX, json!({}), &[])
+            .await?;
+        parse_account_info(&response)
     }
 
     pub async fn set_proxy_port(&self, port: u16) {
@@ -126,6 +156,19 @@ impl InnerTube {
             req = req.header("X-Goog-Visitor-Id", v);
         }
 
+        // a signed in account rides along every call, which is what personalises home, search and radio
+        let account = self.account.read().await.clone();
+        if let Some(ref account) = account {
+            req = req.header("X-Goog-AuthUser", "0");
+            // a hand edited cookie could hold bytes a header refuses, so a bad value is left off rather than crashing
+            if let Ok(cookie) = reqwest::header::HeaderValue::from_str(&account.cookie) {
+                req = req.header(reqwest::header::COOKIE, cookie);
+            }
+            if let Ok(auth) = reqwest::header::HeaderValue::from_str(&account.authorization()) {
+                req = req.header(reqwest::header::AUTHORIZATION, auth);
+            }
+        }
+
         let resp = req
             .json(&body)
             .send()
@@ -134,10 +177,11 @@ impl InnerTube {
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(format!(
-                "YouTube answered with an error ({}).",
-                status.as_u16()
-            ));
+            let code = status.as_u16();
+            if account.is_some() && (code == 401 || code == 403) {
+                return Err(REJECTED_COOKIE.to_string());
+            }
+            return Err(format!("YouTube answered with an error ({}).", code));
         }
 
         let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
@@ -1903,4 +1947,61 @@ fn split_artists(raw: &str) -> Vec<String> {
         .map(fold_match)
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+// the account header is youtube's own proof the cookie works; a signed out body has no header, and a stored name can't stand in for it
+fn parse_account_info(response: &Json) -> Result<AccountInfo, String> {
+    let header = response
+        .get("actions")
+        .at(0)
+        .get("openPopupAction")
+        .get("popup")
+        .get("multiPageMenuRenderer")
+        .get("header")
+        .get("activeAccountHeaderRenderer");
+    if !header.exists() {
+        return Err(REJECTED_COOKIE.to_string());
+    }
+    let name = header
+        .get("accountName")
+        .text()
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| REJECTED_COOKIE.to_string())?;
+    Ok(AccountInfo {
+        name,
+        handle: header.get("channelHandle").text(),
+        photo: header.get("accountPhoto").thumbnail_url(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn response(body: &str) -> Json {
+        Json::from_str(body).expect("fixture is json")
+    }
+
+    #[test]
+    fn reads_the_signed_in_account_header() {
+        let body = r#"{"actions":[{"openPopupAction":{"popup":{"multiPageMenuRenderer":{"header":{"activeAccountHeaderRenderer":{"accountName":{"runs":[{"text":"Raj Sharma"}]},"channelHandle":{"runs":[{"text":"@raj"}]},"accountPhoto":{"thumbnails":[{"url":"https://example.com/small.jpg","width":88,"height":88},{"url":"https://example.com/big.jpg","width":176,"height":176}]}}}}}}}]}"#;
+        let info = parse_account_info(&response(body)).expect("the header proves the cookie");
+        assert_eq!(info.name, "Raj Sharma");
+        assert_eq!(info.handle.as_deref(), Some("@raj"));
+        assert_eq!(info.photo.as_deref(), Some("https://example.com/big.jpg"));
+    }
+
+    #[test]
+    fn a_signed_out_body_is_not_a_valid_cookie() {
+        let body = r#"{"actions":[{"openPopupAction":{"popup":{"multiPageMenuRenderer":{"sections":[],"style":"MULTI_PAGE_MENU_STYLE_STYLE_UNKNOWN","trackingParams":""}}}}]}"#;
+        let message = parse_account_info(&response(body)).expect_err("there is no account header");
+        assert!(message.contains("didn't accept"));
+    }
+
+    #[test]
+    fn a_header_without_a_name_is_not_a_valid_cookie() {
+        let body = r#"{"actions":[{"openPopupAction":{"popup":{"multiPageMenuRenderer":{"header":{"activeAccountHeaderRenderer":{"channelHandle":{"runs":[{"text":"@raj"}]}}}}}}}]}"#;
+        let message = parse_account_info(&response(body)).expect_err("the name is missing");
+        assert!(message.contains("didn't accept"));
+    }
 }
