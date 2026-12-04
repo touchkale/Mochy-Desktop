@@ -272,6 +272,9 @@ pub struct PlaylistPage {
     pub playlist: PlaylistItem,
     pub songs: Vec<SongItem>,
     pub continuation: Option<String>,
+    // youtube only offers its editor for playlists this account made
+    #[serde(default)]
+    pub owned: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -59,6 +59,14 @@ impl Json {
         }
     }
 
+    // every value of an object, for walking youtube's nested renderer trees without cloning them
+    pub fn values(&self) -> Vec<&Json> {
+        match &self.0 {
+            Value::Object(map) => map.values().map(Self::wrap_ref).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn first(&self) -> &Json {
         self.at(0)
     }

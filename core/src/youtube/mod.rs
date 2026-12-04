@@ -2,6 +2,7 @@ pub mod account;
 pub mod client;
 pub mod innertube;
 pub mod json;
+pub mod library;
 pub mod models;
 pub mod proxy;
 pub mod renderers;

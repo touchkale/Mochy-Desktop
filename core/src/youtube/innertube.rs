@@ -774,6 +774,7 @@ impl InnerTube {
             .get("sectionListRenderer")
             .get("contents")
             .at(0);
+        let editable = base.get("musicEditablePlaylistDetailHeaderRenderer").exists();
         let header = if base.get("musicResponsiveHeaderRenderer").exists() {
             base.get("musicResponsiveHeaderRenderer")
         } else {
@@ -816,6 +817,7 @@ impl InnerTube {
                 .get("contents")
                 .continuation()
                 .or_else(|| shelf.continuation()),
+            owned: editable,
         })
     }
 

@@ -316,6 +316,14 @@ struct StoreData {
     extra: HashMap<String, serde_json::Value>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LibrarySource {
+    #[default]
+    Local,
+    YouTubeMusic,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaylistSummary {
@@ -335,6 +343,12 @@ pub struct PlaylistSummary {
     pub device_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>,
+    // youtube music's own playlists can't be edited here yet, local ones can
+    #[serde(default)]
+    pub owned: bool,
+    // youtube gives the count on its tile, local playlists count their song ids
+    #[serde(default)]
+    pub song_count: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -349,6 +363,13 @@ pub struct LibrarySnapshot {
     pub gacha_pool: Vec<SongItem>,
     pub recap: MonthRecap,
     pub device_playlists: Vec<PlaylistSummary>,
+    // where this snapshot came from, and who it belongs to when it's youtube music's
+    #[serde(default)]
+    pub source: LibrarySource,
+    #[serde(default)]
+    pub account_name: Option<String>,
+    #[serde(default)]
+    pub sync_error: Option<String>,
 }
 
 pub struct Library {
@@ -994,6 +1015,8 @@ impl Library {
                     description: p.description.clone(),
                     device_name: None,
                     device_id: None,
+                    owned: true,
+                    song_count: Some(p.song_ids.len()),
                 }
             })
             .collect();
@@ -1018,6 +1041,8 @@ impl Library {
                 description: None,
                 device_name: Some(p.device_name.clone()),
                 device_id: Some(p.device_id.clone()),
+                owned: false,
+                song_count: Some(p.song_ids.len()),
             })
             .collect();
 
@@ -1151,6 +1176,9 @@ impl Library {
             gacha_pool,
             recap,
             device_playlists,
+            source: LibrarySource::Local,
+            account_name: None,
+            sync_error: None,
         }
     }
 
@@ -1265,6 +1293,34 @@ mod tests {
         assert_eq!(saved["futureTopLevel"], 42);
         assert_eq!(saved["playlists"][0]["futureTag"], "keep-me");
         assert_eq!(saved["playlists"][0]["cover"], "bl");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn snapshot_marks_ownership_and_authoritative_song_counts() {
+        let dir = temp_dir("snapshot-source");
+        let path = dir.join("Library.json");
+        let data = serde_json::json!({
+            "playlists": [{
+                "id": "p1", "name": "Gym", "createdAt": 1,
+                "songIds": ["s1", "s2"], "isPinned": false
+            }],
+            "mirrored": [{
+                "id": "m1", "deviceId": "dev1", "deviceName": "Pixel",
+                "name": "Phone mix", "songIds": ["s3"]
+            }]
+        });
+        fs::write(&path, serde_json::to_string_pretty(&data).unwrap()).unwrap();
+        let snap = Library::open(path).snapshot().await;
+
+        assert_eq!(snap.source, LibrarySource::Local);
+        assert_eq!(snap.account_name, None);
+        assert_eq!(snap.sync_error, None);
+        assert!(snap.playlists[0].owned);
+        assert_eq!(snap.playlists[0].song_count, Some(2));
+        assert!(!snap.device_playlists[0].owned);
+        assert_eq!(snap.device_playlists[0].song_count, Some(1));
 
         let _ = fs::remove_dir_all(&dir);
     }

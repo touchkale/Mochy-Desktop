@@ -8,7 +8,7 @@ use crate::gfx::Color;
 use crate::theme::{bold, font, ACCENT, HOVER, SURFACE, TEXT, TEXT_SECONDARY, TEXT_TERTIARY};
 use crate::ui::{col, div, icon, id, id_at, row, sub, text, Curve, El, Ui};
 use crate::widgets::{bounce, hover};
-use mochy_core::library::{LibrarySnapshot, PlaylistSummary};
+use mochy_core::library::{LibrarySnapshot, LibrarySource, PlaylistSummary};
 use mochy_core::youtube::models::{PlaylistItem, SongItem, YTItem};
 
 // playlist tile measurements, slightly roomier than home shelves for a dedicated library grid
@@ -58,6 +58,8 @@ pub enum LibraryAction {
     NewPlaylist,
     TogglePin(String),
     Delete(String),
+    // a failed youtube music read, asked for again
+    Retry,
 }
 
 // the chips along the top, the phone's library tabs
@@ -132,6 +134,11 @@ impl LibraryPage {
                 self.filter = i.min(FILTERS.len() - 1);
                 None
             }
+            LibraryAction::Retry => {
+                self.picker = None;
+                backend.library();
+                None
+            }
             LibraryAction::TogglePin(id) => {
                 self.picker = None;
                 backend.playlist(PlaylistEdit::TogglePin(id));
@@ -177,55 +184,90 @@ impl LibraryPage {
         let Some(snap) = &this.snapshot else {
             return (div().w_full().h_full().child(page.child(skeleton_grid())), action);
         };
+        let yt = snap.source == LibrarySource::YouTubeMusic;
+        if let Some(error) = snap.sync_error.as_deref() {
+            let card = sync_error_card(ui, error, &mut action);
+            return (div().w_full().h_full().child(page.child(card.margin(22.0, 0.0, 0.0, 0.0))), action);
+        }
         let width = frame.width - frame.content_x - frame.gutter;
-        match this.filter {
-            0 => {
-                page = page.child(stats_card(covers, snap, width).margin(22.0, 0.0, 0.0, 0.0));
-                page = page.child(category_cards(ui, covers, snap, &mut action).margin(18.0, 0.0, 0.0, 0.0));
-                let pinned: Vec<(usize, &PlaylistSummary)> = snap.playlists.iter().enumerate().filter(|(_, p)| p.is_pinned).collect();
-                if !pinned.is_empty() {
-                    let mut tiles = row().wrap().align_start().gap(TILE_GAP);
-                    for (i, p) in pinned.into_iter().take(12) {
-                        tiles = tiles.child(this.tile(ui, covers, p, i, &mut action));
+        if yt {
+            match this.filter {
+                // youtube music has no local stats, categories or new-playlist tile, only its own playlists
+                0 | 1 => {
+                    let mut tiles = row().wrap().align_start().gap(TILE_GAP).margin(22.0, 0.0, 0.0, 0.0);
+                    tiles = tiles.child(liked_tile(ui, covers, snap, &mut action));
+                    for (i, p) in snap.playlists.iter().enumerate() {
+                        tiles = tiles.child(this.tile(ui, covers, p, i, false, &mut action));
                     }
-                    page = page.child(heading("Pinned")).child(tiles);
+                    page = page.child(tiles);
                 }
-                if !snap.recent_songs.is_empty() {
-                    page = page.child(heading("Played lately")).child(song_list(ui, covers, &snap.recent_songs, 8, "lib-recent", &mut action));
+                2 => {
+                    if ui.clicked(id("lib-liked-play")) && !snap.liked_songs.is_empty() {
+                        action = LibraryAction::Play(snap.liked_songs.clone(), 0);
+                    }
+                    let play = row().id(id("lib-liked-play")).self_start().gap(8.0).px(20.0).py(10.0).radius(999.0).bg(Color::WHITE).margin(22.0, 0.0, 12.0, 0.0).child(icon("play", 13.0, Color::BLACK)).child(text("Play all", bold(14.0, Color::BLACK)));
+                    page = page.child_if(!snap.liked_songs.is_empty(), || play).child(song_list(ui, covers, &snap.liked_songs, 500, "lib-liked-row", &mut action));
+                    if snap.liked_songs.is_empty() {
+                        page = page.child(text("Songs you like show up here.", font(14.0, TEXT_TERTIARY)).margin(22.0, 0.0, 0.0, 4.0));
+                    }
                 }
-            }
-            1 => {
-                let mut tiles = row().wrap().align_start().gap(TILE_GAP).margin(22.0, 0.0, 0.0, 0.0);
-                tiles = tiles.child(liked_tile(ui, covers, snap, &mut action)).child(new_tile(ui));
-                for (i, p) in snap.playlists.iter().enumerate() {
-                    tiles = tiles.child(this.tile(ui, covers, p, i, &mut action));
+                3 => {
+                    page = page.child(text("History isn't synced from YouTube Music yet.", font(14.0, TEXT_TERTIARY)).margin(22.0, 0.0, 0.0, 4.0));
                 }
-                page = page.child(tiles);
-            }
-            2 => {
-                if ui.clicked(id("lib-liked-play")) && !snap.liked_songs.is_empty() {
-                    action = LibraryAction::Play(snap.liked_songs.clone(), 0);
-                }
-                let play = row().id(id("lib-liked-play")).self_start().gap(8.0).px(20.0).py(10.0).radius(999.0).bg(Color::WHITE).margin(22.0, 0.0, 12.0, 0.0).child(icon("play", 13.0, Color::BLACK)).child(text("Play all", bold(14.0, Color::BLACK)));
-                page = page.child_if(!snap.liked_songs.is_empty(), || play).child(song_list(ui, covers, &snap.liked_songs, 500, "lib-liked-row", &mut action));
-                if snap.liked_songs.is_empty() {
-                    page = page.child(text("Songs you like show up here.", font(14.0, TEXT_TERTIARY)).margin(22.0, 0.0, 0.0, 4.0));
+                _ => {
+                    page = page.child(text("Device playlists live in the local library.", font(14.0, TEXT_TERTIARY)).margin(22.0, 0.0, 0.0, 4.0));
                 }
             }
-            3 => {
-                page = page.child(song_list(ui, covers, &snap.recent_songs, 200, "lib-history", &mut action).margin(22.0, 0.0, 0.0, 0.0));
-                if snap.recent_songs.is_empty() {
-                    page = page.child(text("What you play shows up here.", font(14.0, TEXT_TERTIARY)).margin(22.0, 0.0, 0.0, 4.0));
+        } else {
+            match this.filter {
+                0 => {
+                    page = page.child(stats_card(covers, snap, width).margin(22.0, 0.0, 0.0, 0.0));
+                    page = page.child(category_cards(ui, covers, snap, &mut action).margin(18.0, 0.0, 0.0, 0.0));
+                    let pinned: Vec<(usize, &PlaylistSummary)> = snap.playlists.iter().enumerate().filter(|(_, p)| p.is_pinned).collect();
+                    if !pinned.is_empty() {
+                        let mut tiles = row().wrap().align_start().gap(TILE_GAP);
+                        for (i, p) in pinned.into_iter().take(12) {
+                            tiles = tiles.child(this.tile(ui, covers, p, i, true, &mut action));
+                        }
+                        page = page.child(heading("Pinned")).child(tiles);
+                    }
+                    if !snap.recent_songs.is_empty() {
+                        page = page.child(heading("Played lately")).child(song_list(ui, covers, &snap.recent_songs, 8, "lib-recent", &mut action));
+                    }
                 }
-            }
-            _ => {
-                let mut remote = row().wrap().align_start().gap(TILE_GAP).margin(22.0, 0.0, 0.0, 0.0);
-                for (i, playlist) in snap.device_playlists.iter().enumerate() {
-                    remote = remote.child(device_tile(ui, covers, playlist, i, &mut action));
+                1 => {
+                    let mut tiles = row().wrap().align_start().gap(TILE_GAP).margin(22.0, 0.0, 0.0, 0.0);
+                    tiles = tiles.child(liked_tile(ui, covers, snap, &mut action)).child(new_tile(ui));
+                    for (i, p) in snap.playlists.iter().enumerate() {
+                        tiles = tiles.child(this.tile(ui, covers, p, i, true, &mut action));
+                    }
+                    page = page.child(tiles);
                 }
-                page = page.child(remote);
-                if snap.device_playlists.is_empty() {
-                    page = page.child(text("Pair your phone in Settings, Device integration, and its playlists show up here.", font(14.0, TEXT_TERTIARY)).margin(22.0, 0.0, 0.0, 4.0));
+                2 => {
+                    if ui.clicked(id("lib-liked-play")) && !snap.liked_songs.is_empty() {
+                        action = LibraryAction::Play(snap.liked_songs.clone(), 0);
+                    }
+                    let play = row().id(id("lib-liked-play")).self_start().gap(8.0).px(20.0).py(10.0).radius(999.0).bg(Color::WHITE).margin(22.0, 0.0, 12.0, 0.0).child(icon("play", 13.0, Color::BLACK)).child(text("Play all", bold(14.0, Color::BLACK)));
+                    page = page.child_if(!snap.liked_songs.is_empty(), || play).child(song_list(ui, covers, &snap.liked_songs, 500, "lib-liked-row", &mut action));
+                    if snap.liked_songs.is_empty() {
+                        page = page.child(text("Songs you like show up here.", font(14.0, TEXT_TERTIARY)).margin(22.0, 0.0, 0.0, 4.0));
+                    }
+                }
+                3 => {
+                    page = page.child(song_list(ui, covers, &snap.recent_songs, 200, "lib-history", &mut action).margin(22.0, 0.0, 0.0, 0.0));
+                    if snap.recent_songs.is_empty() {
+                        page = page.child(text("What you play shows up here.", font(14.0, TEXT_TERTIARY)).margin(22.0, 0.0, 0.0, 4.0));
+                    }
+                }
+                _ => {
+                    let mut remote = row().wrap().align_start().gap(TILE_GAP).margin(22.0, 0.0, 0.0, 0.0);
+                    for (i, playlist) in snap.device_playlists.iter().enumerate() {
+                        remote = remote.child(device_tile(ui, covers, playlist, i, &mut action));
+                    }
+                    page = page.child(remote);
+                    if snap.device_playlists.is_empty() {
+                        page = page.child(text("Pair your phone in Settings, Device integration, and its playlists show up here.", font(14.0, TEXT_TERTIARY)).margin(22.0, 0.0, 0.0, 4.0));
+                    }
                 }
             }
         }
@@ -237,10 +279,10 @@ impl LibraryPage {
         (div().w_full().h_full().child(page).child_opt(overlay), action)
     }
 
-    fn tile<'a>(&'a self, ui: &mut Ui, covers: &mut Covers<'_>, playlist: &'a PlaylistSummary, i: usize, action: &mut LibraryAction) -> El<'a> {
+    fn tile<'a>(&'a self, ui: &mut Ui, covers: &mut Covers<'_>, playlist: &'a PlaylistSummary, i: usize, can_edit: bool, action: &mut LibraryAction) -> El<'a> {
         let choice = self.choices.get(i).and_then(Option::as_ref);
         let open_here = self.picker.as_deref() == Some(playlist.id.as_str());
-        playlist_tile(ui, covers, playlist, choice, i, open_here, action)
+        playlist_tile(ui, covers, playlist, choice, i, open_here, can_edit, action)
     }
 
     fn active_picker(&self) -> Option<(usize, &PlaylistSummary, Option<&CoverChoice>)> {
@@ -449,6 +491,7 @@ fn playlist_tile<'a>(
     choice: Option<&'a CoverChoice>,
     index: usize,
     picker_here: bool,
+    can_edit: bool,
     action: &mut LibraryAction,
 ) -> El<'a> {
     let me = id_at("lib-playlist", index);
@@ -463,7 +506,7 @@ fn playlist_tile<'a>(
     if ui.context_clicked(me) {
         *action = LibraryAction::Menu(playlist_item(&playlist.id, &playlist.name));
     }
-    if ui.clicked(more) {
+    if can_edit && ui.clicked(more) {
         *action = LibraryAction::OpenPicker(playlist.id.clone());
     } else if ui.clicked(me) {
         let cover = match choice {
@@ -496,14 +539,22 @@ fn playlist_tile<'a>(
             artwork::artwork(covers, artwork::summary_art(playlist, choice), Shape::Rounded(ART_RADIUS), ART_SIZE, ART_SIZE)
                 .shadow(8.0 + 4.0 * h, 22.0 + 6.0 * h, Color::BLACK.with_alpha(0.38 + 0.14 * h))
                 .scale(1.0 + 0.025 * h),
-        )
-        .child(more_btn);
+        );
+    // youtube music's playlists aren't ours to pin, delete or cover, so they get no corner button
+    let art = if can_edit { art.child(more_btn) } else { art };
 
     let sub_row = row()
         .gap(5.0)
         .margin(2.0, 0.0, 0.0, 0.0)
         .child_if(playlist.is_pinned, || icon("pin", 11.0, TEXT_SECONDARY))
-        .child(text(song_count(playlist.song_ids.len()), font(12.0, TEXT_SECONDARY).lines(1)));
+        .child(text(
+            match playlist.song_count {
+                Some(count) => song_count(count),
+                // youtube doesn't always say how many songs a playlist has, and an unknown count is not an empty one
+                None => "Playlist".to_string(),
+            },
+            font(12.0, TEXT_SECONDARY).lines(1),
+        ));
 
     col()
         .id(me)
@@ -735,6 +786,23 @@ fn song_count(count: usize) -> String {
 }
 
 fn library_summary(snap: &LibrarySnapshot) -> String {
+    if snap.source == LibrarySource::YouTubeMusic {
+        let mut parts = vec!["Your YouTube Music library".to_string()];
+        if let Some(name) = snap.account_name.as_deref().filter(|name| !name.trim().is_empty()) {
+            parts.push(format!("Signed in as {name}"));
+        }
+        match snap.playlists.len() {
+            0 => {}
+            1 => parts.push("1 playlist".to_string()),
+            n => parts.push(format!("{n} playlists")),
+        }
+        match snap.liked_songs.len() {
+            0 => {}
+            1 => parts.push("1 liked song".to_string()),
+            n => parts.push(format!("{n} liked songs")),
+        }
+        return parts.join(" · ");
+    }
     let playlists = match snap.playlists.len() {
         0 => None,
         1 => Some("1 playlist".to_string()),
@@ -751,6 +819,34 @@ fn library_summary(snap: &LibrarySnapshot) -> String {
         (None, Some(l)) => l,
         (None, None) => "Your playlists and liked songs".into(),
     }
+}
+
+// a youtube music read that failed, with a way to ask again instead of an empty grid
+fn sync_error_card<'a>(ui: &mut Ui, message: &str, action: &mut LibraryAction) -> El<'a> {
+    let retry = id("lib-retry");
+    if ui.clicked(retry) {
+        *action = LibraryAction::Retry;
+    }
+    let lit = hover(ui, retry);
+    col()
+        .w_full()
+        .max_w(560.0)
+        .p(22.0)
+        .radius(24.0)
+        .gap(12.0)
+        .bg(SURFACE)
+        .child(text("Couldn't load your YouTube Music library", bold(17.0, TEXT)))
+        .child(text(message.to_string(), font(13.5, TEXT_SECONDARY).lines(3)))
+        .child(
+            row()
+                .id(retry)
+                .self_start()
+                .px(16.0)
+                .py(9.0)
+                .radius(999.0)
+                .bg(Color::WHITE.with_alpha(0.9 + 0.1 * lit))
+                .child(text("Try again", bold(13.0, Color::BLACK))),
+        )
 }
 
 #[cfg(test)]

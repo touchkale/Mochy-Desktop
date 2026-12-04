@@ -8,6 +8,7 @@ use crate::pages::Opened;
 use crate::theme::{bold, font, TEXT, TEXT_SECONDARY};
 use crate::ui::{col, div, icon, id, id_at, row, text, El, Id, Ui};
 use crate::widgets::{bounce, hover};
+use mochy_core::library::LibrarySource;
 use mochy_core::youtube::models::{AlbumItem, PlaylistItem, SongItem, YTItem};
 use serde_json::json;
 
@@ -217,6 +218,10 @@ fn own_playlist(shell: &Shell, playlist_id: &str) -> Option<bool> {
         return Some(false);
     }
     let snap = shell.library.snapshot()?;
+    // youtube music's playlists are read only in this phase, so no local edit actions are offered
+    if snap.source == LibrarySource::YouTubeMusic {
+        return Some(false);
+    }
     let found = snap.playlists.iter().chain(&snap.device_playlists).find(|p| p.id == playlist_id)?;
     Some(found.device_id.is_none())
 }
@@ -491,6 +496,10 @@ fn writable_playlists(shell: &Shell, target: &Target) -> Vec<(String, String)> {
         _ => None,
     };
     let Some(snap) = shell.library.snapshot() else { return Vec::new() };
+    // youtube music's playlists can't take songs from here, and adding would send a stale local snapshot
+    if snap.source == LibrarySource::YouTubeMusic {
+        return Vec::new();
+    }
     snap.playlists.iter().filter(|p| p.device_id.is_none() && Some(p.id.as_str()) != skip).map(|p| (p.id.clone(), p.name.clone())).collect()
 }
 

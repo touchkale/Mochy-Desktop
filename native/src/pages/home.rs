@@ -282,7 +282,7 @@ fn playlist_card(summary: &PlaylistSummary) -> PlaylistItem {
         id: summary.id.clone(),
         title: summary.name.clone(),
         author: summary.device_name.clone(),
-        song_count_text: Some(song_count(summary.song_ids.len())),
+        song_count_text: Some(song_count(summary.song_count.unwrap_or(summary.song_ids.len()))),
         thumbnail: picked.or_else(|| summary.covers.first().cloned()),
     }
 }
@@ -299,7 +299,7 @@ fn song_count(count: usize) -> String {
 mod tests {
     use super::*;
     use crate::pages::sections::Kind;
-    use mochy_core::library::{MonthRecap, TopSongEntry};
+    use mochy_core::library::{LibrarySource, MonthRecap, TopSongEntry};
 
     fn song(id: &str) -> SongItem {
         SongItem { id: id.into(), title: id.into(), artists: vec![], album: None, duration: None, thumbnail: format!("https://covers/{id}"), explicit: false, music_video_type: None, source: None }
@@ -308,12 +308,15 @@ mod tests {
     #[test]
     fn library_snapshot_feeds_home_rows_in_phone_order() {
         let snap = LibrarySnapshot {
+            source: LibrarySource::Local,
+            account_name: None,
+            sync_error: None,
             liked_ids: vec!["l1".into()],
             liked_songs: vec![song("l1")],
             recent_songs: vec![song("r1")],
             playlists: vec![
-                PlaylistSummary { id: "p1".into(), name: "Gym".into(), created_at: 1, song_ids: vec!["r1".into()], is_pinned: true, covers: vec!["https://covers/r1".into()], cover: Some("bl".into()), description: None, device_name: None, device_id: None },
-                PlaylistSummary { id: "p2".into(), name: "Chill".into(), created_at: 2, song_ids: vec![], is_pinned: false, covers: vec![], cover: None, description: None, device_name: None, device_id: None },
+                PlaylistSummary { id: "p1".into(), name: "Gym".into(), created_at: 1, song_ids: vec!["r1".into()], is_pinned: true, covers: vec!["https://covers/r1".into()], cover: Some("bl".into()), description: None, device_name: None, device_id: None, owned: true, song_count: None },
+                PlaylistSummary { id: "p2".into(), name: "Chill".into(), created_at: 2, song_ids: vec![], is_pinned: false, covers: vec![], cover: None, description: None, device_name: None, device_id: None, owned: true, song_count: None },
             ],
             on_repeat: None,
             forgotten_favorites: vec![song("f1")],

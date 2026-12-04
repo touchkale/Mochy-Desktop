@@ -14,6 +14,7 @@ use mochy_core::lyrics::service::LyricsService;
 use mochy_core::recommend::{self, Recommender, RowKind, Taste};
 use mochy_core::youtube::account::{Account, AccountInfo};
 use mochy_core::youtube::innertube::InnerTube;
+use mochy_core::youtube::library::yt_library_error;
 use mochy_core::youtube::models::{ArtistPage, FeedSection, HomePage, MoodSection, NextResult, SearchSuggestions, SongItem, StreamInfo, WatchEndpoint, YTItem};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -550,7 +551,18 @@ impl Backend {
                                 }
                                 Request::Library => {
                                     library.reload().await;
-                                    if lib_outgoing.send(LibraryReply::Snapshot(library.snapshot().await)).is_ok() {
+                                    // a connected account replaces the tab with its own library, and a failed read still says why
+                                    let snapshot = match innertube.account().await {
+                                        Some(account) => {
+                                            let name = Some(account.info().name);
+                                            match innertube.yt_library_snapshot(name.clone()).await {
+                                                Ok(snapshot) => snapshot,
+                                                Err(message) => yt_library_error(name, message),
+                                            }
+                                        }
+                                        None => library.snapshot().await,
+                                    };
+                                    if lib_outgoing.send(LibraryReply::Snapshot(snapshot)).is_ok() {
                                         wake();
                                     }
                                     None
@@ -1438,6 +1450,13 @@ async fn load_collection(innertube: &InnerTube, library: &Library, id: &Collecti
         }
         CollectionId::Playlist(playlist_id) => {
             if playlist_id == LOCAL_LIKED_ID {
+                // signed in, the tab's liked songs are youtube music's Liked Music playlist
+                if innertube.account().await.is_some() {
+                    let page = innertube.playlist_all("LM", 1000).await.map_err(sorry)?;
+                    let cover = page.songs.first().map(|s| s.thumbnail.clone()).filter(|u| !u.is_empty());
+                    let subtitle = song_count_label(page.songs.len());
+                    return Ok(Collection { title: "Liked songs".into(), subtitle, cover, songs: page.songs });
+                }
                 library.reload().await;
                 let snap = library.snapshot().await;
                 let cover = snap.liked_songs.first().map(|s| s.thumbnail.clone()).filter(|u| !u.is_empty());
@@ -1455,7 +1474,7 @@ async fn load_collection(innertube: &InnerTube, library: &Library, id: &Collecti
                 };
                 return Ok(Collection { title, subtitle, cover, songs });
             }
-            let page = innertube.playlist(playlist_id).await.map_err(sorry)?;
+            let page = innertube.playlist_all(playlist_id, 1000).await.map_err(sorry)?;
             let subtitle = page.playlist.author.clone().or(page.playlist.song_count_text.clone()).unwrap_or_else(|| "Playlist".into());
             Ok(Collection { title: page.playlist.title, subtitle, cover: page.playlist.thumbnail, songs: page.songs })
         }

@@ -1050,12 +1050,12 @@ fn playlist_summary_to_item(pl: &PlaylistSummary) -> YTItem {
         Some(CoverChoice::Picked(path)) => Some(path),
         _ => None,
     });
-    let count = pl.song_ids.len();
+    let count = pl.song_count.unwrap_or(pl.song_ids.len());
     let count_text = if count == 1 { "1 song".to_string() } else { format!("{count} songs") };
     YTItem::Playlist(PlaylistItem {
         id: pl.id.clone(),
         title: pl.name.clone(),
-        author: pl.device_name.clone().or_else(|| Some("Your playlist".into())),
+        author: pl.device_name.clone().or_else(|| Some(if pl.owned { "Your playlist" } else { "YouTube Music" }.into())),
         song_count_text: Some(count_text),
         thumbnail: picked_cover.or_else(|| pl.covers.first().cloned()),
     })
@@ -1064,7 +1064,7 @@ fn playlist_summary_to_item(pl: &PlaylistSummary) -> YTItem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mochy_core::library::MonthRecap;
+    use mochy_core::library::{LibrarySource, MonthRecap};
     use mochy_core::youtube::models::{AlbumRef, ArtistRef};
 
     fn sample_song(id: &str, title: &str, artist: &str, explicit: bool) -> SongItem {
@@ -1083,6 +1083,9 @@ mod tests {
 
     fn sample_snapshot() -> LibrarySnapshot {
         LibrarySnapshot {
+            source: LibrarySource::Local,
+            account_name: None,
+            sync_error: None,
             liked_ids: vec!["s1".into(), "s2".into()],
             liked_songs: vec![
                 sample_song("s1", "Crazy In Love", "Beyoncé", false),
@@ -1100,6 +1103,8 @@ mod tests {
                 description: Some("synthwave and pop".into()),
                 device_name: None,
                 device_id: None,
+                owned: true,
+                song_count: None,
             }],
             on_repeat: None,
             forgotten_favorites: vec![],
