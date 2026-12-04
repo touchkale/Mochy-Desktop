@@ -7,4 +7,5 @@ pub mod models;
 pub mod proxy;
 pub mod renderers;
 pub mod search;
+pub mod sync;
 pub mod write;

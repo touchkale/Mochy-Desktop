@@ -41,6 +41,9 @@ pub(crate) struct IntegrationsUi {
     yt_checking: bool,
     yt_error: Option<String>,
     yt_expired: bool,
+    yt_linked: usize,
+    yt_syncing: bool,
+    yt_sync_note: Option<String>,
 }
 
 impl IntegrationsUi {
@@ -52,6 +55,7 @@ impl IntegrationsUi {
         self.yt_error = None;
         self.yt_checking = false;
         self.yt_expired = false;
+        self.yt_syncing = false;
     }
 }
 
@@ -87,8 +91,9 @@ fn load_fields(shell: &mut Shell) {
     f.lfm_key = pref_str(s, &["integrations", "lastfm", "key"], "").to_string();
     f.lfm_secret = pref_str(s, &["integrations", "lastfm", "secret"], "").to_string();
     f.loaded = true;
-    // the signed in account lives in the backend, not in settings, so ask it once when the page first opens
+    // the signed in account and its linked playlists live in the backend, not in settings, so ask once when the page opens
     shell.backend.ytmusic_status();
+    shell.backend.yt_sync_status();
 }
 
 fn hub<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
@@ -511,12 +516,15 @@ fn ytmusic_page<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
             )
     };
 
-    col()
+    let mut page = col()
         .w_full()
         .child(back_button(ui, id("int-back"), "Integrations"))
         .child(page_title("YouTube Music"))
-        .child(body)
-        .child_opt(error.map(|message| text(message, font(12.5, TEXT_SECONDARY)).margin(10.0, 0.0, 0.0, 0.0)))
+        .child(body);
+    if signed_in {
+        page = page.child(yt_sync_section(shell, ui));
+    }
+    page.child_opt(error.map(|message| text(message, font(12.5, TEXT_SECONDARY)).margin(10.0, 0.0, 0.0, 0.0)))
         .child(
             text(
                 "The cookie is a full Google session. It stays on this computer, and Disconnect deletes it.",
@@ -524,6 +532,47 @@ fn ytmusic_page<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
             )
             .margin(12.0, 0.0, 0.0, 6.0),
         )
+}
+
+// an explicit two-way pass, linked by playlist id so running it again only adds what's missing
+fn yt_sync_section<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
+    let syncing = shell.settings_ui.integrations.yt_syncing;
+    let push = ui.clicked(id("yt-push"));
+    let pull = ui.clicked(id("yt-pull"));
+    if (push || pull) && !syncing {
+        shell.settings_ui.integrations.yt_syncing = true;
+        shell.settings_ui.integrations.yt_sync_note = None;
+        if push {
+            shell.backend.yt_sync_push();
+        } else {
+            shell.backend.yt_sync_pull();
+        }
+    }
+    let linked = shell.settings_ui.integrations.yt_linked;
+    let line = match linked {
+        0 => "No playlists linked yet".to_string(),
+        1 => "1 playlist linked".to_string(),
+        n => format!("{n} playlists linked"),
+    };
+    let note = shell.settings_ui.integrations.yt_sync_note.clone();
+    let push_label = if syncing { "Syncing..." } else { "Push local playlists" };
+    let pull_label = if syncing { "Syncing..." } else { "Pull YouTube Music playlists" };
+    col()
+        .w_full()
+        .gap(10.0)
+        .child(section_title("Library sync"))
+        .child(text(line, font(13.5, TEXT_SECONDARY)))
+        .child(
+            row()
+                .gap(8.0)
+                .child(action_pill(ui, id("yt-push"), push_label, false, false))
+                .child(action_pill(ui, id("yt-pull"), pull_label, false, false)),
+        )
+        .child(text(
+            "Playlists are linked by ID; same-name copies may duplicate on the first sync. Additions to linked playlists sync both ways, removals aren't propagated, and each playlist is capped at 1000 songs.",
+            font(12.0, TEXT_TERTIARY).lines(4),
+        ))
+        .child_opt(note.map(|note| text(note, font(12.5, TEXT_SECONDARY).lines(3))))
 }
 
 // what the youtube music account answered, kept on the page and never carrying the cookie itself
@@ -583,6 +632,47 @@ pub(super) fn accept_account(shell: &mut Shell, news: crate::backend::AccountNew
     };
     if let Some(message) = toast {
         shell.toast(message);
+    }
+    if refresh {
+        shell.backend.home();
+        shell.backend.library();
+    }
+}
+
+// what a playlist sync run answered, kept on the page above the account note
+pub(super) fn accept_sync(shell: &mut Shell, news: crate::backend::SyncNews) {
+    use crate::backend::SyncNews;
+    let mut toast = None;
+    let mut failed = false;
+    let refresh = {
+        let f = &mut shell.settings_ui.integrations;
+        match news {
+            SyncNews::Status(linked) => {
+                f.yt_linked = linked;
+                false
+            }
+            SyncNews::Done { message, linked } => {
+                f.yt_syncing = false;
+                f.yt_linked = linked;
+                f.yt_sync_note = Some(message.clone());
+                toast = Some(message);
+                true
+            }
+            SyncNews::Failed(message) => {
+                f.yt_syncing = false;
+                f.yt_sync_note = Some(message.clone());
+                toast = Some(message);
+                failed = true;
+                false
+            }
+        }
+    };
+    if let Some(message) = toast {
+        shell.toast(message);
+    }
+    if failed {
+        // a partial run still links what it finished, so the count has to catch up
+        shell.backend.yt_sync_status();
     }
     if refresh {
         shell.backend.home();

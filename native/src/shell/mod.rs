@@ -686,6 +686,7 @@ impl Shell {
             }
             Reply::Integration(news) => settings_integrations::accept(self, news),
             Reply::YtAccount(news) => settings_integrations::accept_account(self, news),
+            Reply::YtSync(news) => settings_integrations::accept_sync(self, news),
             Reply::Update(news) => self.accept_update(news),
             Reply::Profiles(news) => self.accept_profiles(news),
             Reply::Modules(list) => {

@@ -16,7 +16,9 @@ use mochy_core::youtube::account::{Account, AccountInfo};
 use mochy_core::youtube::innertube::InnerTube;
 use mochy_core::youtube::library::yt_library_error;
 use mochy_core::youtube::models::{ArtistPage, FeedSection, HomePage, MoodSection, NextResult, SearchSuggestions, SongItem, StreamInfo, WatchEndpoint, YTItem};
+use mochy_core::youtube::sync::{self};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -118,6 +120,7 @@ pub enum Reply {
     Toast(String),
     Integration(IntegrationNews),
     YtAccount(AccountNews),
+    YtSync(SyncNews),
     Update(UpdateNews),
     Search { query: String, filter: Option<String>, result: Result<SearchOutcome, String> },
     SearchMore { query: String, filter: String, result: Result<(Vec<YTItem>, Option<String>), String> },
@@ -192,6 +195,13 @@ pub enum AccountNews {
     Expired(String),
     Failed(String),
     Disconnected,
+}
+
+// what a run of the local <-> youtube music playlist sync is doing
+pub enum SyncNews {
+    Status(usize),
+    Done { message: String, linked: usize },
+    Failed(String),
 }
 
 // changes to the playlists made on this computer
@@ -304,6 +314,9 @@ enum Request {
     YtPlaylistCreate { name: String, description: String, songs: Vec<SongItem> },
     YtPlaylistEdit { id: String, name: String, description: Option<String> },
     YtPlaylistDelete { id: String },
+    YtSyncStatus,
+    YtSyncPush,
+    YtSyncPull,
     CheckUpdate { previews: bool, manual: bool },
     Search { query: String, filter: Option<String>, hide_explicit: bool },
     SearchMore { query: String, filter: String, token: String, hide_explicit: bool },
@@ -356,6 +369,9 @@ impl Backend {
                     let lyrics = LyricsService::new(innertube.clone());
                     let recommender = Recommender::new(innertube.clone());
                     let library = Library::new();
+                    // which local playlist maps to which youtube one, and one lock so two syncs never overlap
+                    let sync_map = Arc::new(tokio::sync::RwLock::new(sync::load(&library.data_dir())));
+                    let sync_lock = Arc::new(tokio::sync::Mutex::new(()));
                     // the cookie keeps to its own file beside the library, so profile switches and exports never carry it
                     let account_path = library.data_dir().join("ytmusic-account.json");
                     if let Some(account) = Account::load(&account_path) {
@@ -430,6 +446,8 @@ impl Backend {
                         let image_gate = image_gate.clone();
                         let account_lock = account_lock.clone();
                         let account_path = account_path.clone();
+                        let sync_map = sync_map.clone();
+                        let sync_lock = sync_lock.clone();
                         let (innertube, lyrics, library, local, link, outgoing, lib_outgoing, link_outgoing, wake) = (
                             innertube.clone(),
                             lyrics.clone(),
@@ -1210,6 +1228,181 @@ impl Backend {
                                         Err(message) => Some(Reply::Toast(message)),
                                     },
                                 },
+                                Request::YtSyncStatus => {
+                                    let linked = sync_map.read().await.playlists.len();
+                                    Some(Reply::YtSync(SyncNews::Status(linked)))
+                                }
+                                Request::YtSyncPush => {
+                                    let _sync_guard = sync_lock.lock().await;
+                                    if innertube.account().await.is_none() {
+                                        Some(Reply::YtSync(SyncNews::Failed("Connect a YouTube Music account first.".into())))
+                                    } else {
+                                        match innertube.library_playlists().await {
+                                            Err(message) => Some(Reply::YtSync(SyncNews::Failed(message))),
+                                            Ok(yt_playlists) => {
+                                                let local = library.snapshot().await;
+                                                let yt_ids: HashSet<String> = yt_playlists.iter().map(|p| p.item.id.clone()).collect();
+                                                let mut map = sync_map.read().await.clone();
+                                                // a link whose youtube playlist is gone is dropped so the next pass can make a new one
+                                                map.playlists.retain(|_, yt_id| yt_ids.contains(yt_id));
+                                                let pending: Vec<String> = local
+                                                    .playlists
+                                                    .iter()
+                                                    .filter(|p| p.device_id.is_none() && map.linked_yt(&p.id).is_none())
+                                                    .map(|p| p.id.clone())
+                                                    .collect();
+                                                let mut pushed = 0usize;
+                                                let mut updated = 0usize;
+                                                let mut failure = None;
+                                                for local_id in pending {
+                                                    let Some((name, _cover, description, songs)) = library.playlist_songs(&local_id).await else { continue };
+                                                    let ids: Vec<String> = songs
+                                                        .iter()
+                                                        .filter(|song| song.source.is_none())
+                                                        .map(|song| song.id.clone())
+                                                        .collect();
+                                                    match innertube.create_playlist(&name, description.as_deref().unwrap_or(""), &ids).await {
+                                                        Ok(yt_id) => {
+                                                            map.playlists.insert(local_id, yt_id);
+                                                            pushed += 1;
+                                                            if let Err(message) = sync::save(&library.data_dir(), &map) {
+                                                                failure = Some(format!("Pushed {pushed} new and updated {updated} before this one failed: {message}"));
+                                                                break;
+                                                            }
+                                                        }
+                                                        Err(message) => {
+                                                            failure = Some(format!("Pushed {pushed} new and updated {updated} before this one failed: {message}"));
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                if failure.is_none() {
+                                                    for playlist in local.playlists.iter().filter(|p| p.device_id.is_none()) {
+                                                        let Some(yt_id) = map.linked_yt(&playlist.id).map(str::to_string) else { continue };
+                                                        let Some((_name, _cover, _description, songs)) = library.playlist_songs(&playlist.id).await else { continue };
+                                                        // each side keeps the playlist to its first thousand songs
+                                                        let local_ids: Vec<String> = songs
+                                                            .iter()
+                                                            .filter(|song| song.source.is_none())
+                                                            .map(|song| song.id.clone())
+                                                            .take(1000)
+                                                            .collect();
+                                                        let page = match innertube.playlist_all(&yt_id, 1000).await {
+                                                            Ok(page) => page,
+                                                            Err(message) => {
+                                                                failure = Some(format!("Pushed {pushed} new and updated {updated} before this one failed: {message}"));
+                                                                break;
+                                                            }
+                                                        };
+                                                        let remote_ids: HashSet<String> = page.songs.iter().map(|song| song.id.clone()).collect();
+                                                        let missing = sync::missing_ids(&local_ids, &remote_ids);
+                                                        if missing.is_empty() {
+                                                            continue;
+                                                        }
+                                                        match innertube.add_to_playlist(&yt_id, &missing).await {
+                                                            Ok(()) => updated += 1,
+                                                            Err(message) => {
+                                                                failure = Some(format!("Pushed {pushed} new and updated {updated} before this one failed: {message}"));
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                let saved = sync::save(&library.data_dir(), &map);
+                                                let linked = map.playlists.len();
+                                                *sync_map.write().await = map;
+                                                if failure.is_none() {
+                                                    if let Err(message) = saved {
+                                                        failure = Some(message);
+                                                    }
+                                                }
+                                                send_yt_snapshot(&innertube, &lib_outgoing, &wake).await;
+                                                Some(Reply::YtSync(match failure {
+                                                    Some(message) => SyncNews::Failed(message),
+                                                    None => SyncNews::Done {
+                                                        message: format!("Pushed {pushed} new and updated {updated} linked playlists to YouTube Music."),
+                                                        linked,
+                                                    },
+                                                }))
+                                            }
+                                        }
+                                    }
+                                }
+                                Request::YtSyncPull => {
+                                    let _sync_guard = sync_lock.lock().await;
+                                    if innertube.account().await.is_none() {
+                                        Some(Reply::YtSync(SyncNews::Failed("Connect a YouTube Music account first.".into())))
+                                    } else {
+                                        match innertube.library_playlists().await {
+                                            Err(message) => Some(Reply::YtSync(SyncNews::Failed(message))),
+                                            Ok(yt_playlists) => {
+                                                let local = library.snapshot().await;
+                                                let local_ids: HashSet<String> = local.playlists.iter().map(|p| p.id.clone()).collect();
+                                                let mut map = sync_map.read().await.clone();
+                                                // a link whose local playlist was deleted is dropped so the next pull makes a fresh copy
+                                                map.playlists.retain(|local_id, _| local_ids.contains(local_id));
+                                                let linked: HashSet<String> = map.playlists.values().cloned().collect();
+                                                let mut pulled = 0usize;
+                                                let mut updated = 0usize;
+                                                let mut failure = None;
+                                                for playlist in yt_playlists.iter().filter(|p| !linked.contains(&p.item.id)) {
+                                                    match innertube.playlist_all(&playlist.item.id, 1000).await {
+                                                        Ok(page) => {
+                                                            let local_id = mochy_core::library::new_playlist_id();
+                                                            library.create_playlist(local_id.clone(), playlist.item.title.clone(), None, None).await;
+                                                            library.add_all_to_playlist(page.songs, &local_id).await;
+                                                            map.playlists.insert(local_id, playlist.item.id.clone());
+                                                            pulled += 1;
+                                                            if let Err(message) = sync::save(&library.data_dir(), &map) {
+                                                                failure = Some(format!("Pulled {pulled} new and updated {updated} before this one failed: {message}"));
+                                                                break;
+                                                            }
+                                                        }
+                                                        Err(message) => {
+                                                            failure = Some(format!("Pulled {pulled} new and updated {updated} before this one failed: {message}"));
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                if failure.is_none() {
+                                                    for (local_id, yt_id) in &map.playlists {
+                                                        let Some((_name, _cover, _description, songs)) = library.playlist_songs(local_id).await else { continue };
+                                                        let local_ids: HashSet<String> = songs.iter().map(|song| song.id.clone()).collect();
+                                                        let page = match innertube.playlist_all(yt_id, 1000).await {
+                                                            Ok(page) => page,
+                                                            Err(message) => {
+                                                                failure = Some(format!("Pulled {pulled} new and updated {updated} before this one failed: {message}"));
+                                                                break;
+                                                            }
+                                                        };
+                                                        let missing: Vec<SongItem> = page.songs.into_iter().filter(|song| !local_ids.contains(&song.id)).collect();
+                                                        if missing.is_empty() {
+                                                            continue;
+                                                        }
+                                                        library.add_all_to_playlist(missing, local_id).await;
+                                                        updated += 1;
+                                                    }
+                                                }
+                                                let saved = sync::save(&library.data_dir(), &map);
+                                                let linked = map.playlists.len();
+                                                *sync_map.write().await = map;
+                                                if failure.is_none() {
+                                                    if let Err(message) = saved {
+                                                        failure = Some(message);
+                                                    }
+                                                }
+                                                send_yt_snapshot(&innertube, &lib_outgoing, &wake).await;
+                                                Some(Reply::YtSync(match failure {
+                                                    Some(message) => SyncNews::Failed(message),
+                                                    None => SyncNews::Done {
+                                                        message: format!("Pulled {pulled} new and updated {updated} linked playlists from YouTube Music."),
+                                                        linked,
+                                                    },
+                                                }))
+                                            }
+                                        }
+                                    }
+                                },
                             };
                             if let Some(reply) = reply {
                                 if outgoing.send(reply).is_ok() {
@@ -1335,6 +1528,18 @@ impl Backend {
 
     pub fn yt_playlist_delete(&self, id: String) {
         let _ = self.requests.send(Request::YtPlaylistDelete { id });
+    }
+
+    pub fn yt_sync_status(&self) {
+        let _ = self.requests.send(Request::YtSyncStatus);
+    }
+
+    pub fn yt_sync_push(&self) {
+        let _ = self.requests.send(Request::YtSyncPush);
+    }
+
+    pub fn yt_sync_pull(&self) {
+        let _ = self.requests.send(Request::YtSyncPull);
     }
 
     // how long a finished song was really heard, for the stats here and on paired devices
@@ -1576,6 +1781,14 @@ async fn lastfm_sign_in(http: &reqwest::Client, key: &str, secret: &str) -> Inte
 }
 
 // the signed in account's library, or an empty snapshot carrying the reason it's empty
+async fn send_yt_snapshot(innertube: &InnerTube, out: &mpsc::Sender<LibraryReply>, wake: &Wake) {
+    if let Some(snapshot) = current_yt_snapshot(innertube).await {
+        if out.send(LibraryReply::Snapshot(snapshot)).is_ok() {
+            wake();
+        }
+    }
+}
+
 async fn current_yt_snapshot(innertube: &InnerTube) -> Option<LibrarySnapshot> {
     let account = innertube.account().await?;
     let name = Some(account.info().name);
