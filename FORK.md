@@ -6,6 +6,17 @@ The upstream project is the original work and deserves the credit. This fork add
 
 `README.md` is upstream's readme and is intentionally left as it is. This file documents what the fork adds and how to build, connect and release it.
 
+## Status (5 Dec 2026)
+
+`1.1.0` is the latest release and works. The **Refresh from Brave** button is on the
+`wip/refresh-from-brave` branch and is **not released**.
+
+The macOS reader works in a terminal harness (24/24 Brave cookies decrypted, the
+32-byte host hash stripped, the account validated). The installed app still reports
+"Brave doesn't have a working music.youtube.com session", so the app-context
+SQLite/Keychain path is the open issue. The code includes a direct read-only DB
+fallback and a detailed failing-stage error to continue from.
+
 ## What this fork adds
 
 All of it is opt-in: without a connected account, Mochy behaves like upstream.
@@ -91,7 +102,7 @@ Deleting `ytmusic-sync.json` unlinks everything, so the next sync treats the pla
 
 ## Staying in sync with upstream
 
-`main` is kept as a pristine copy of `ryukeicii/Mochy-Desktop`; fork work lives on feature branches (currently `feat/ytmusic-account`). The helper script does the fetch, fast-forward and rebase:
+`main` is pristine upstream; fork work lives on `feat/ytmusic-account` (1.1.0) and `wip/refresh-from-brave` (1.1.1 WIP, current default). The helper script does the fetch, fast-forward and rebase:
 
 ```bash
 ./scripts/sync-upstream.sh

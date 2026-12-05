@@ -27,6 +27,13 @@ impl InnerTube {
             )
             .await?;
         let grid = library_grid(&response);
+        // a signed out answer is a 200 with a sign in message and no grid, not an empty library
+        if !grid.exists()
+            && (find_key(&response, "signInEndpoint").is_some()
+                || find_key(&response, "messageRenderer").is_some())
+        {
+            return Err("YouTube Music didn't accept the saved cookie. Reconnect with a fresh one.".to_string());
+        }
         // the first grid starts with youtube's create tile, which is not a playlist
         let mut playlists = parse_playlists(grid.get("items").array(), true);
         let mut token = grid.continuation();
@@ -81,10 +88,13 @@ impl InnerTube {
     // the library tab's snapshot when a youtube music account is connected
     pub async fn yt_library_snapshot(&self, account_name: Option<String>) -> Result<LibrarySnapshot, String> {
         let playlists = self.library_playlists().await?;
-        let liked = self.playlist_all("LM", 1000).await?;
+        // the playlist grid is still useful without the liked songs, so that read only empties the liked list
+        let liked = self.playlist_all("LM", 1000).await.ok();
         let mut snapshot = empty_yt_snapshot(account_name, None);
-        snapshot.liked_ids = liked.songs.iter().map(|song| song.id.clone()).collect();
-        snapshot.liked_songs = liked.songs;
+        if let Some(liked) = liked {
+            snapshot.liked_ids = liked.songs.iter().map(|song| song.id.clone()).collect();
+            snapshot.liked_songs = liked.songs;
+        }
         snapshot.playlists = playlists
             .into_iter()
             .map(|playlist| {

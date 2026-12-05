@@ -195,6 +195,7 @@ pub enum AccountNews {
     Expired(String),
     Failed(String),
     Disconnected,
+    BraveConnected { info: AccountInfo, profile: String },
 }
 
 // what a run of the local <-> youtube music playlist sync is doing
@@ -305,7 +306,6 @@ enum Request {
     Scrobble(Accounts, Listen),
     LastfmConnect { key: String, secret: String },
     ListenbrainzCheck(String),
-    YtAccountStatus,
     YtAccountCheck,
     YtAccountConnect(String),
     YtAccountDisconnect,
@@ -317,6 +317,7 @@ enum Request {
     YtSyncStatus,
     YtSyncPush,
     YtSyncPull,
+    YtBraveRefresh,
     CheckUpdate { previews: bool, manual: bool },
     Search { query: String, filter: Option<String>, hide_explicit: bool },
     SearchMore { query: String, filter: String, token: String, hide_explicit: bool },
@@ -1067,10 +1068,6 @@ impl Backend {
                                 Request::ListenbrainzCheck(token) => {
                                     Some(Reply::Integration(IntegrationNews::ListenbrainzChecked(scrobble::listenbrainz_user(&innertube.http, &token).await)))
                                 }
-                                Request::YtAccountStatus => {
-                                    let account = innertube.account().await;
-                                    Some(Reply::YtAccount(AccountNews::Status(account.map(|a| a.info()))))
-                                }
                                 Request::YtAccountCheck => {
                                     // queue behind any connect or disconnect, then read the account that actually survived it
                                     let _account_guard = account_lock.lock().await;
@@ -1231,6 +1228,10 @@ impl Backend {
                                 Request::YtSyncStatus => {
                                     let linked = sync_map.read().await.playlists.len();
                                     Some(Reply::YtSync(SyncNews::Status(linked)))
+                                }
+                                Request::YtBraveRefresh => {
+                                    let _account_guard = account_lock.lock().await;
+                                    Some(Reply::YtAccount(brave_refresh(&innertube, &account_path).await))
                                 }
                                 Request::YtSyncPush => {
                                     let _sync_guard = sync_lock.lock().await;
@@ -1542,6 +1543,10 @@ impl Backend {
         let _ = self.requests.send(Request::YtSyncPull);
     }
 
+    pub fn yt_brave_refresh(&self) {
+        let _ = self.requests.send(Request::YtBraveRefresh);
+    }
+
     // how long a finished song was really heard, for the stats here and on paired devices
     pub fn record_listen(&self, song: SongItem, started_ms: i64, listened_ms: i64) {
         let _ = self.requests.send(Request::RecordListen { song, started_ms, listened_ms });
@@ -1714,11 +1719,6 @@ impl Backend {
         let _ = self.requests.send(Request::ListenbrainzCheck(token));
     }
 
-    // who is signed in to youtube music, answered from memory without touching the network
-    pub fn ytmusic_status(&self) {
-        let _ = self.requests.send(Request::YtAccountStatus);
-    }
-
     // proves the saved cookie still works so an expired account shows on the settings page
     pub fn ytmusic_check(&self) {
         let _ = self.requests.send(Request::YtAccountCheck);
@@ -1781,6 +1781,55 @@ async fn lastfm_sign_in(http: &reqwest::Client, key: &str, secret: &str) -> Inte
 }
 
 // the signed in account's library, or an empty snapshot carrying the reason it's empty
+// brave's own session is tried profile by profile; nothing is written until YouTube accepts it
+async fn brave_refresh(innertube: &InnerTube, account_path: &Path) -> AccountNews {
+    let previous = innertube.account().await;
+    let candidates = match tokio::task::spawn_blocking(mochy_core::youtube::brave::read_cookies).await {
+        Ok(Ok(candidates)) => candidates,
+        Ok(Err(message)) => {
+            innertube.set_account(previous).await;
+            return AccountNews::Failed(message);
+        }
+        Err(_) => {
+            innertube.set_account(previous).await;
+            return AccountNews::Failed("Couldn't read Brave's cookies. Try again.".to_string());
+        }
+    };
+
+    let mut last_error = None;
+    for candidate in candidates {
+        let Ok(account) = Account::from_cookie(&candidate.cookie) else { continue };
+        innertube.set_account(Some(account.clone())).await;
+        match innertube.account_info().await {
+            Ok(info) => {
+                let mut account = account;
+                account.name = Some(info.name.clone());
+                account.handle = info.handle.clone();
+                account.photo = info.photo.clone();
+                match account.save(account_path) {
+                    Ok(()) => {
+                        innertube.set_account(Some(account)).await;
+                        return AccountNews::BraveConnected { info, profile: candidate.profile };
+                    }
+                    Err(message) => {
+                        last_error = Some(message);
+                        innertube.set_account(previous.clone()).await;
+                    }
+                }
+            }
+            Err(message) => {
+                last_error = Some(message);
+                innertube.set_account(previous.clone()).await;
+            }
+        }
+    }
+    innertube.set_account(previous).await;
+    let detail = last_error.map(|error| format!(" ({error})")).unwrap_or_default();
+    AccountNews::Failed(format!(
+        "Brave's YouTube Music session didn't work. Sign in at music.youtube.com in Brave and try again.{detail}"
+    ))
+}
+
 async fn send_yt_snapshot(innertube: &InnerTube, out: &mpsc::Sender<LibraryReply>, wake: &Wake) {
     if let Some(snapshot) = current_yt_snapshot(innertube).await {
         if out.send(LibraryReply::Snapshot(snapshot)).is_ok() {

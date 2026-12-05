@@ -387,6 +387,9 @@ impl Shell {
                     self.settings_ui.devices.sub = devices::DevicesSub::Add;
                     self.backend.link_open_pairing();
                 }
+                (settings_prefs::Category::Integrations, "ytmusic") => {
+                    self.settings_ui.integrations.sub = Some("ytmusic");
+                }
                 _ => {}
             }
         }
@@ -1678,6 +1681,9 @@ impl Shell {
                         } else {
                             playlist_form::open_new(self, Vec::new());
                         }
+                    }
+                    LibraryAction::OpenYtSettings => {
+                        self.open_settings(Some("integrations"), Some("ytmusic"));
                     }
                     other => {
                         if let Some(opened) = self.library.handle(other, &self.backend) {

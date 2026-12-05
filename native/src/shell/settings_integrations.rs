@@ -44,6 +44,7 @@ pub(crate) struct IntegrationsUi {
     yt_linked: usize,
     yt_syncing: bool,
     yt_sync_note: Option<String>,
+    yt_brave_checking: bool,
 }
 
 impl IntegrationsUi {
@@ -56,6 +57,7 @@ impl IntegrationsUi {
         self.yt_checking = false;
         self.yt_expired = false;
         self.yt_syncing = false;
+        self.yt_brave_checking = false;
     }
 }
 
@@ -91,8 +93,10 @@ fn load_fields(shell: &mut Shell) {
     f.lfm_key = pref_str(s, &["integrations", "lastfm", "key"], "").to_string();
     f.lfm_secret = pref_str(s, &["integrations", "lastfm", "secret"], "").to_string();
     f.loaded = true;
-    // the signed in account and its linked playlists live in the backend, not in settings, so ask once when the page opens
-    shell.backend.ytmusic_status();
+    // validate the saved session on open so an expired cookie shows its real state, not a stale cached name
+    shell.settings_ui.integrations.yt_checking = true;
+    shell.settings_ui.integrations.yt_error = None;
+    shell.backend.ytmusic_check();
     shell.backend.yt_sync_status();
 }
 
@@ -431,6 +435,13 @@ fn ytmusic_page<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
     let checking = shell.settings_ui.integrations.yt_checking;
     let expired = shell.settings_ui.integrations.yt_expired;
     let error = shell.settings_ui.integrations.yt_error.clone();
+    let brave_checking = shell.settings_ui.integrations.yt_brave_checking;
+    if cfg!(target_os = "macos") && ui.clicked(id("yt-brave")) && !brave_checking {
+        shell.settings_ui.integrations.yt_brave_checking = true;
+        shell.settings_ui.integrations.yt_error = None;
+        shell.backend.yt_brave_refresh();
+    }
+    let brave_label = if brave_checking { "Reading Brave..." } else { "Refresh from Brave" };
 
     if signed_in {
         if ui.clicked(id("yt-check")) && !checking {
@@ -453,25 +464,28 @@ fn ytmusic_page<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
         } else {
             format!("Signed in as {name}")
         };
-        card_group().child(
-            row()
-                .w_full()
-                .px(14.0)
-                .py(12.0)
-                .gap(12.0)
-                .align_center()
-                .child(light_badge("check"))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(3.0)
-                        .child(text(title, bold(14.0, TEXT)))
-                        .child_if(handle.is_some(), || text(handle.unwrap_or_default(), font(12.5, TEXT_SECONDARY))),
-                )
-                .child(action_pill(ui, id("yt-check"), label, false, false))
-                .child(action_pill(ui, id("yt-disconnect"), "Disconnect", true, false)),
-        )
+        let mut account_row = row()
+            .w_full()
+            .px(14.0)
+            .py(12.0)
+            .gap(12.0)
+            .align_center()
+            .child(light_badge("check"))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(text(title, bold(14.0, TEXT)))
+                    .child_if(handle.is_some(), || text(handle.unwrap_or_default(), font(12.5, TEXT_SECONDARY))),
+            );
+        if cfg!(target_os = "macos") {
+            account_row = account_row.child(action_pill(ui, id("yt-brave"), brave_label, false, false));
+        }
+        account_row = account_row
+            .child(action_pill(ui, id("yt-check"), label, false, false))
+            .child(action_pill(ui, id("yt-disconnect"), "Disconnect", true, false));
+        card_group().child(account_row)
     } else {
         let (field, _, submitted) = text_field(
             ui,
@@ -498,22 +512,34 @@ fn ytmusic_page<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
             }
         }
         let label = if checking { "Checking..." } else { "Connect" };
-        card_group()
-            .pad(14.0, 14.0, 14.0, 14.0)
-            .gap(10.0)
-            .child(
-                text(
-                    "Open music.youtube.com signed in, open the browser's Network tab, reload the page, then copy the whole Cookie request header.",
-                    font(12.5, TEXT_SECONDARY).line_height(1.35).lines(3),
-                ),
-            )
-            .child(field)
-            .child(
-                row()
+        let mut card = card_group().pad(14.0, 14.0, 14.0, 14.0).gap(10.0);
+        if cfg!(target_os = "macos") {
+            card = card.child(
+                col()
+                    .w_full()
                     .gap(8.0)
-                    .child(action_pill(ui, id("yt-paste"), "Paste", false, false))
-                    .child(action_pill(ui, id("yt-connect"), label, false, true)),
-            )
+                    .child(action_pill(ui, id("yt-brave"), brave_label, false, true))
+                    .child(
+                        text(
+                            "Reads the current music.youtube.com session from Brave. macOS may ask for Keychain access; no cookie is shown.",
+                            font(12.0, TEXT_SECONDARY).line_height(1.3).lines(2),
+                        ),
+                    ),
+            );
+        }
+        card.child(
+            text(
+                "Open music.youtube.com signed in, open the browser's Network tab, reload the page, then copy the whole Cookie request header.",
+                font(12.5, TEXT_SECONDARY).line_height(1.35).lines(3),
+            ),
+        )
+        .child(field)
+        .child(
+            row()
+                .gap(8.0)
+                .child(action_pill(ui, id("yt-paste"), "Paste", false, false))
+                .child(action_pill(ui, id("yt-connect"), label, false, true)),
+        )
     };
 
     let mut page = col()
@@ -582,6 +608,7 @@ pub(super) fn accept_account(shell: &mut Shell, news: crate::backend::AccountNew
     let refresh = {
         let f = &mut shell.settings_ui.integrations;
         f.yt_checking = false;
+        f.yt_brave_checking = false;
         match news {
             AccountNews::Status(info) => {
                 f.yt_error = None;
@@ -605,6 +632,15 @@ pub(super) fn accept_account(shell: &mut Shell, news: crate::backend::AccountNew
                 f.yt_name = Some(info.name.clone());
                 f.yt_handle = info.handle;
                 toast = Some(format!("YouTube Music connected as {}.", info.name));
+                true
+            }
+            AccountNews::BraveConnected { info, profile } => {
+                f.yt_error = None;
+                f.yt_expired = false;
+                f.yt_cookie.clear();
+                f.yt_name = Some(info.name.clone());
+                f.yt_handle = info.handle;
+                toast = Some(format!("Signed in as {} from Brave ({}).", info.name, profile));
                 true
             }
             AccountNews::Expired(message) => {

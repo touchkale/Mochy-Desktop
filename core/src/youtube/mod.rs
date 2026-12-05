@@ -1,4 +1,5 @@
 pub mod account;
+pub mod brave;
 pub mod client;
 pub mod innertube;
 pub mod json;

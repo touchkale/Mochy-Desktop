@@ -58,8 +58,9 @@ pub enum LibraryAction {
     NewPlaylist,
     TogglePin(String),
     Delete(String),
-    // a failed youtube music read, asked for again
+    // a failed youtube music read, asked for again or fixed in settings
     Retry,
+    OpenYtSettings,
 }
 
 // the chips along the top, the phone's library tabs
@@ -156,7 +157,7 @@ impl LibraryPage {
             }
             // playing and the song menu are the shell's to do
             // the shell answers these itself
-            LibraryAction::Play(..) | LibraryAction::Menu(_) | LibraryAction::NewPlaylist => None,
+            LibraryAction::Play(..) | LibraryAction::Menu(_) | LibraryAction::NewPlaylist | LibraryAction::OpenYtSettings => None,
         }
     }
 
@@ -824,10 +825,15 @@ fn library_summary(snap: &LibrarySnapshot) -> String {
 // a youtube music read that failed, with a way to ask again instead of an empty grid
 fn sync_error_card<'a>(ui: &mut Ui, message: &str, action: &mut LibraryAction) -> El<'a> {
     let retry = id("lib-retry");
+    let reconnect = id("lib-reconnect");
     if ui.clicked(retry) {
         *action = LibraryAction::Retry;
     }
+    if ui.clicked(reconnect) {
+        *action = LibraryAction::OpenYtSettings;
+    }
     let lit = hover(ui, retry);
+    let reconnect_lit = hover(ui, reconnect);
     col()
         .w_full()
         .max_w(560.0)
@@ -839,13 +845,26 @@ fn sync_error_card<'a>(ui: &mut Ui, message: &str, action: &mut LibraryAction) -
         .child(text(message.to_string(), font(13.5, TEXT_SECONDARY).lines(3)))
         .child(
             row()
-                .id(retry)
                 .self_start()
-                .px(16.0)
-                .py(9.0)
-                .radius(999.0)
-                .bg(Color::WHITE.with_alpha(0.9 + 0.1 * lit))
-                .child(text("Try again", bold(13.0, Color::BLACK))),
+                .gap(8.0)
+                .child(
+                    row()
+                        .id(retry)
+                        .px(16.0)
+                        .py(9.0)
+                        .radius(999.0)
+                        .bg(Color::WHITE.with_alpha(0.9 + 0.1 * lit))
+                        .child(text("Try again", bold(13.0, Color::BLACK))),
+                )
+                .child(
+                    row()
+                        .id(reconnect)
+                        .px(16.0)
+                        .py(9.0)
+                        .radius(999.0)
+                        .bg(Color::WHITE.with_alpha(0.1 + 0.08 * reconnect_lit))
+                        .child(text("Reconnect", bold(13.0, TEXT))),
+                ),
         )
 }
 
